@@ -1,0 +1,13 @@
+{
+  "name": "lingobyline-checks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs && cd dist && rm -f ../downloads/LingoByLine.zip && zip -qr -X ../downloads/LingoByLine.zip .",
+    "test": "node --test tests/playback.test.js"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}
