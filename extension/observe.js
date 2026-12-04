@@ -155,13 +155,24 @@
       url
     ) || /dash\+xml|mpegurl/i.test(mime);
 
+  function isExtensionRequest(input) {
+    try {
+      const url = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
+      return typeof url === 'string' && new URL(url, document.baseURI).protocol === 'chrome-extension:';
+    } catch {
+      return false; // Let fetch handle invalid or unsupported inputs.
+    }
+  }
+
   const originalFetch = window.fetch;
   window.fetch = function (...args) {
+    if (isExtensionRequest(args[0])) return originalFetch.apply(this, args);
     const path = currentPath(),
       seq = ++order;
     return originalFetch.apply(this, args).then((response) => {
       try {
-        if (response.ok && interesting(response.url, response.headers.get('content-type'))) {
+        if (!response.ok || response.url.startsWith('chrome-extension:')) return response;
+        if (interesting(response.url, response.headers.get('content-type'))) {
           response
             .clone()
             .text()

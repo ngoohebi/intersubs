@@ -2,168 +2,91 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>LingoByLine</title>
     <style>
-      body {
-        margin: 0;
-        padding: 18px;
-        width: 300px;
-        color: #f2f3ed;
-        background: #171c1a;
-        font:
-          14px/1.45 'DM Sans',
-          system-ui,
-          sans-serif;
+      :root {
         color-scheme: dark;
+        --on: #c0efaf;
+        --on-ink: #17341f;
+        --text: #f0f5ee;
+        --muted: #bac8bf;
+        --line: #35443a;
+        --field: #202b24;
+        font: 14px/1.45 system-ui, sans-serif;
+        color: var(--text);
+        background: #151d19;
       }
-      header {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        font-size: 20px;
-        font-weight: 650;
-        margin-bottom: 12px;
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      body { width: 320px; margin: 0; padding: 16px; }
+      header { display: flex; align-items: center; gap: 11px; margin-bottom: 14px; }
+      header img { width: 34px; height: 34px; }
+      h1 { margin: 0; font-size: 17px; line-height: 1.2; letter-spacing: -.03em; }
+      header p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+      header p.on { color: var(--on); }
+      label.switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; }
+      .hero {
+        min-height: 52px; padding: 10px 12px 10px 14px; border: 1px solid #4a5a50; border-radius: 12px;
+        background: #1c2620; font-weight: 650; font-size: 15px;
       }
-      img {
-        width: 28px;
+      .hero:has(input:checked) { border-color: var(--on); background: #1f3024; }
+      input[role="switch"] {
+        appearance: none; flex: none; width: 38px; height: 22px; margin: 0; border-radius: 11px;
+        background: #3a4a40; position: relative; cursor: pointer; transition: background .15s;
       }
-      h2 {
-        margin: 14px 0 6px;
-        font-size: 12px;
-        font-weight: 650;
-        letter-spacing: 0.02em;
-        color: #c2d5c7;
-        text-transform: uppercase;
+      input[role="switch"]::before {
+        content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+        border-radius: 50%; background: #e6eee8; transition: transform .15s;
       }
-      .services {
-        margin: 0;
-        padding: 4px 12px;
-        list-style: none;
-        border: 1px solid #3a4a40;
-        border-radius: 10px;
-      }
-      .services li + li {
-        border-top: 1px solid #2c3a31;
-      }
-      label.switch {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        min-height: 38px;
-        cursor: pointer;
-      }
-      .here {
-        margin-left: 6px;
-        padding: 1px 6px;
-        border-radius: 6px;
-        background: #263b2c;
-        color: #dcf9d4;
-        font-size: 11px;
-      }
-      input[role='switch'] {
-        appearance: none;
-        flex: none;
-        width: 38px;
-        height: 22px;
-        margin: 0;
-        border-radius: 11px;
-        background: #3a4a40;
-        position: relative;
-        cursor: pointer;
-      }
-      input[role='switch']::before {
-        content: '';
-        position: absolute;
-        top: 3px;
-        left: 3px;
-        width: 16px;
-        height: 16px;
-        border-radius: 50%;
-        background: #e6eee8;
-        transition: transform 0.15s;
-      }
-      input[role='switch']:checked {
-        background: #6fbf5a;
-      }
-      input[role='switch']:checked::before {
-        transform: translateX(16px);
-        background: #fff;
-      }
-      .langs {
-        display: grid;
-        grid-template-columns: 1fr auto;
-        gap: 6px 8px;
-        align-items: end;
-      }
-      .langs label {
-        display: block;
-        font-size: 12px;
-        color: #ccd2cc;
-      }
+      input[role="switch"]:checked { background: var(--on); }
+      input[role="switch"]:checked::before { transform: translateX(16px); background: var(--on-ink); }
+      .hero input[role="switch"] { width: 46px; height: 26px; border-radius: 13px; }
+      .hero input[role="switch"]::before { width: 20px; height: 20px; }
+      .hero input[role="switch"]:checked::before { transform: translateX(20px); }
+      h2 { margin: 16px 0 6px; font-size: 12px; font-weight: 650; color: #c2d5c7; }
+      .langs { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
+      .langs label { display: block; font-size: 12px; color: var(--muted); }
       select {
-        width: 100%;
-        margin-top: 3px;
-        min-height: 32px;
-        padding: 4px 6px;
-        border: 1px solid #4a5a50;
-        border-radius: 7px;
-        background: #202b24;
-        color: #f4f7f3;
-        font: inherit;
+        display: block; width: 100%; min-height: 34px; margin-top: 3px; padding: 4px 6px; border: 1px solid #4a5a50;
+        border-radius: 7px; background: var(--field); color: #f4f7f3; font: inherit; cursor: pointer;
       }
       button {
-        min-height: 32px;
-        border: 1px solid #4a5a50;
-        border-radius: 8px;
-        background: #242f28;
-        color: inherit;
-        padding: 5px 10px;
-        font: inherit;
-        font-weight: 600;
-        cursor: pointer;
+        min-height: 34px; padding: 5px 10px; border: 1px solid #4a5a50; border-radius: 8px;
+        background: #242f28; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
       }
-      #swap {
-        grid-column: 2;
-        grid-row: 1 / 3;
-        align-self: center;
-      }
-      #open {
-        width: 100%;
-        margin-top: 16px;
-        background: #c0efaf;
-        border-color: #c0efaf;
-        color: #17341f;
-      }
-      #open:disabled {
-        opacity: 0.5;
-        cursor: default;
-      }
-      :focus-visible {
-        outline: 2px solid #cbf9b9;
-        outline-offset: 2px;
-      }
-      p {
-        margin: 10px 0 0;
-        color: #ccd2cc;
-        font-size: 12px;
-      }
-      p:empty {
-        display: none;
-      }
+      button:hover:enabled { filter: brightness(1.15); }
+      button:disabled { cursor: default; opacity: .5; }
+      #swap { grid-column: 2; grid-row: 1 / 3; align-self: center; }
+      .hint { margin: 6px 0 0; color: var(--on); font-size: 12px; }
+      .services { margin: 0; padding: 2px 12px; list-style: none; border: 1px solid #3a4a40; border-radius: 10px; }
+      .services li + li { border-top: 1px solid #2c3a31; }
+      .services label { min-height: 36px; }
+      #open { width: 100%; margin-top: 14px; }
+      #words { width: 100%; margin-top: 8px; }
+      p[role="status"] { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+      p:empty { display: none; }
+      :focus-visible { outline: 2px solid var(--on); outline-offset: 2px; }
     </style>
   </head>
   <body>
-    <header><img src="icons/48.png" alt="" />LingoByLine</header>
-    <h2 id="services-title">Switch on for</h2>
-    <ul class="services" aria-labelledby="services-title"></ul>
-    <h2>Default languages</h2>
+    <header>
+      <img src="icons/48.png" alt="" />
+      <div><h1>LingoByLine</h1><p id="state"></p></div>
+    </header>
+    <label class="switch hero" id="here" hidden><span></span><input type="checkbox" role="switch" /></label>
+    <h2>Your languages</h2>
     <div class="langs">
       <label>Learning language · line 1<select id="first"></select></label>
       <button id="swap" aria-label="Swap lines" title="Swap lines">⇅</button>
       <label>Native language · line 2<select id="second"></select></label>
     </div>
-    <button id="open" disabled>Open player settings</button>
-    <p role="status">Finding the player…</p>
+    <p class="hint" id="hint" hidden>Pick the language you’re learning.</p>
+    <h2 id="services-title"></h2>
+    <ul class="services" aria-labelledby="services-title"></ul>
+    <button id="open" disabled>More settings</button>
+    <button id="words">My words</button>
+    <p role="status"></p>
     <script src="prefs.js"></script>
     <script src="popup.js"></script>
   </body>

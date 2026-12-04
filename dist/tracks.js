@@ -165,7 +165,7 @@ const IntertitleTracks = (() => {
     const local = F.time(line.match(/LOCAL:([\d:.]+)/i)?.[1]);
     return Number.isFinite(pts + local) ? { pts, local } : null;
   }
-  // Readers are time => text functions. list(time) returns the known cues around that time, sorted.
+  // Readers are time => text functions. list(time) returns nearby cues. all() loads a complete track when available.
   function indexed(cues) {
     cues.sort((a, b) => a.start - b.start);
     let longest = 0;
@@ -183,8 +183,20 @@ const IntertitleTracks = (() => {
         if (cues[i].end > time) active.unshift(cues[i].text);
       return active.join('\n');
     };
-    read.list = () => cues;
+    read.list = read.all = () => cues;
     return read;
+  }
+  function mergeCues(lists) {
+    const seen = new Set();
+    const cues = [];
+    for (const list of lists)
+      for (const cue of list) {
+        const id = cue.start + '|' + cue.end + '|' + cue.text;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        cues.push(cue);
+      }
+    return cues.sort((a, b) => a.start - b.start);
   }
   async function reader(track, key, signal, warn) {
     if (track.native) {
@@ -214,10 +226,31 @@ const IntertitleTracks = (() => {
         return refresh() ? fallback(time) : '';
       };
       read.list = () => (refresh() ? fallback.list() : []);
+      const element = track.element;
+      if (element?.getAttribute('src'))
+        read.all = async () => {
+          if (element.readyState < HTMLTrackElement.LOADED) {
+            const wait = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+            await new Promise((resolve) => {
+              const finish = () => {
+                element.removeEventListener('load', finish);
+                element.removeEventListener('error', finish);
+                wait.removeEventListener('abort', finish);
+                resolve();
+              };
+              if (wait.aborted) return finish();
+              element.addEventListener('load', finish);
+              element.addEventListener('error', finish);
+              wait.addEventListener('abort', finish);
+            });
+          }
+          return element.readyState === HTMLTrackElement.LOADED ? read.list() : [];
+        };
       return read;
     }
     let url = track.url,
-      segments = track.segments;
+      segments = track.segments,
+      live = track.live;
     if (!segments) {
       async function fromPlayer() {
         const resolved = await resolveTrack(track, key, signal);
@@ -239,8 +272,10 @@ const IntertitleTracks = (() => {
         body = decoder.decode(await bytes(url, signal));
       }
       const trimmed = F.stripXssi(body).trimStart();
-      if (trimmed.startsWith('#EXTM3U')) segments = F.hlsSegments(body, url);
-      else if (trimmed.startsWith('{')) return indexed(F.json3(trimmed));
+      if (trimmed.startsWith('#EXTM3U')) {
+        segments = F.hlsSegments(body, url);
+        live = !/^#EXT-X-ENDLIST\s*$/m.test(body);
+      } else if (trimmed.startsWith('{')) return indexed(F.json3(trimmed));
       else if (trimmed.startsWith('<'))
         return indexed(
           /<(?:transcript|timedtext)[\s>]/i.test(trimmed) ? F.timedTextXml(trimmed) : F.ttml(trimmed)
@@ -250,6 +285,7 @@ const IntertitleTracks = (() => {
     }
     if (!segments.length) throw Error('The subtitle playlist is empty.');
     const cache = new Map(),
+      pending = new Map(),
       origins = new Map(),
       initials = new Map();
     function cached(map, key, load) {
@@ -292,18 +328,26 @@ const IntertitleTracks = (() => {
       }
       return indexed(cues);
     }
+    function fetchSegment(i) {
+      if (!pending.has(i)) {
+        const state = {};
+        pending.set(i, state);
+        state.ready = load(segments[i])
+          .then(
+            (read) => {
+              state.read = read;
+            },
+            (e) => {
+              state.error = e;
+            }
+          )
+          .finally(() => pending.delete(i));
+      }
+      return pending.get(i);
+    }
     function get(i) {
       if (!cache.has(i)) {
-        const state = {};
-        cache.set(i, state);
-        state.ready = load(segments[i]).then(
-          (read) => {
-            state.read = read;
-          },
-          (e) => {
-            state.error = e;
-          }
-        );
+        cache.set(i, fetchSegment(i));
         if (cache.size > 16) cache.delete(cache.keys().next().value);
       }
       return cache.get(i);
@@ -334,18 +378,29 @@ const IntertitleTracks = (() => {
     // Cues from the segments around time. Neighbours load in the background.
     read.list = (time) => {
       const i = Math.max(0, segmentAt(time));
-      const seen = new Set(),
-        cues = [];
+      const lists = [];
       for (let j = Math.max(0, i - 1); j <= Math.min(segments.length - 1, i + 1); j++)
-        for (const cue of get(j).read?.list() || []) {
-          const id = cue.start + '|' + cue.end + '|' + cue.text;
-          if (seen.has(id)) continue;
-          seen.add(id);
-          cues.push(cue);
-        }
-      return cues.sort((a, b) => a.start - b.start);
+        lists.push(get(j).read?.list() || []);
+      return mergeCues(lists);
     };
+    if (!live)
+      read.all = async () => {
+        const lists = [];
+        const parallel = 6;
+        for (let first = 0; first < segments.length; first += parallel) {
+          signal.throwIfAborted();
+          // Share downloads in flight without evicting playback's cached segments.
+          const states = segments.slice(first, first + parallel).map((_, offset) => {
+            const i = first + offset;
+            return cache.get(i) || fetchSegment(i);
+          });
+          await Promise.all(states.map((state) => state.ready));
+          if (states.some((state) => !state.read)) return [];
+          for (const state of states) lists.push(state.read.list());
+        }
+        return mergeCues(lists);
+      };
     return read;
   }
-  return { reader, bytes };
+  return { reader, indexed, bytes };
 })();

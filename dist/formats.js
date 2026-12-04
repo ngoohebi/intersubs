@@ -10,11 +10,34 @@ const IntertitleFormats = (() => {
   const stripXssi = (s) => s.replace(/^\)\]\}'\s*/, '');
   const language = (code) => {
     try {
-      return new Intl.DisplayNames([navigator.language], { type: 'language' }).of(code);
+      const of = (type, value) => new Intl.DisplayNames([navigator.language], { type }).of(value);
+      // Intl calls Taigi Min Nan Chinese. The script tells a Han track from a Roman Orthography one.
+      if (/^nan(-|$)/i.test(code)) {
+        const script = new Intl.Locale(code).script;
+        return script ? 'Taigi (' + of('script', script) + ')' : 'Taigi';
+      }
+      return of('language', code);
     } catch {
       return code || 'Unspecified language';
     }
   };
+  const taigiExonym =
+    /^(?:(?:Taiwanese )?(?:Southern Min|Min Nan|Minnan|Hokkien)(?: Chinese)?|(?:[臺台][灣湾])?[閩闽]南[語语話话])(?:\s*[(（]\s*(?:Taiwan|[臺台][灣湾])\s*[)）])?/i;
+  const taiwanSuffix = /^\s*[(（]\s*(?:Taiwan|[臺台][灣湾])\s*[)）]/i;
+  // A track's display name. Sites name Taigi tracks Min Nan Chinese, in English, in Han characters
+  // or in the browser's language. Whatever the uploader wrote after that name is kept.
+  function trackName(code, label) {
+    if (!label) return language(code);
+    if (!/^nan(-|$)/i.test(code)) return label;
+    const names = [taigiExonym.exec(label)?.[0]];
+    try {
+      const local = new Intl.DisplayNames([navigator.language], { type: 'language' });
+      for (const c of [code, 'nan-TW', 'nan']) names.push(local.of(c));
+    } catch {}
+    // The longest name wins, so a short one cannot leave the rest of a longer one behind.
+    const name = names.filter((n) => n && label.startsWith(n)).sort((x, y) => y.length - x.length)[0];
+    return name ? 'Taigi' + label.slice(name.length).replace(taiwanSuffix, '') : label;
+  }
   function time(s, tick = 1, fps = 30) {
     if (!s) return NaN;
     const unit = /^(\d+(?:\.\d+)?)(ms|h|m|s|t|f)$/.exec(s);
@@ -333,7 +356,8 @@ const IntertitleFormats = (() => {
             whole: true
           });
         if (segments.length) {
-          if (!result.has(id)) result.set(id, { id, lang, label, kind, segments: [] });
+          if (!result.has(id))
+            result.set(id, { id, lang, label, kind, segments: [], live: mpd.getAttribute('type') === 'dynamic' });
           result.get(id).segments.push(...segments);
         }
       }
@@ -349,6 +373,7 @@ const IntertitleFormats = (() => {
     stripXssi,
     plain,
     language,
+    trackName,
     hlsTracks,
     hlsSegments,
     dashTracks

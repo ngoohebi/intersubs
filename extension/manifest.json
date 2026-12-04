@@ -1,19 +1,20 @@
 {
   "manifest_version": 3,
-  "name": "LingoByLine · Bilingual subtitles",
-  "version": "1.1.0",
-  "description": "Learn languages with dual subtitles on Netflix, YouTube, Prime Video, Disney+ and HBO Max. 100% free forever and open source (MIT).",
+  "name": "LingoByLine \u00b7 Bilingual subtitles",
+  "version": "2.0.0",
+  "description": "Free dual subtitles and on-device word cards for language learning on Netflix, YouTube, Prime Video, Disney+ and HBO Max.",
   "minimum_chrome_version": "120",
   "permissions": [
     "activeTab",
     "scripting",
-    "storage"
+    "storage",
+    "unlimitedStorage"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "LingoByLine: turn on dual subtitles and pick your languages",
+    "default_title": "LingoByLine: turn on and choose your languages",
     "default_popup": "popup.html"
   },
   "icons": {
@@ -198,8 +199,11 @@
         "prefs.js",
         "appearance.js",
         "transcript.js",
-        "picker.js",
+        "wordstore.js",
+        "lexicon.js",
+        "wordcard.js",
         "controlbar.js",
+        "picker.js",
         "player.js"
       ],
       "world": "ISOLATED",

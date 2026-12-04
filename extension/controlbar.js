@@ -13,7 +13,11 @@ const IntertitleControlBar = (() => {
   ].join(',');
   // anchor: the toggle goes immediately before this control. peer: another control in the same row.
   const adapters = {
-    youtube: [{ scope: '#movie_player', anchor: '.ytp-right-controls .ytp-subtitles-button, .ytp-right-controls .ytp-settings-button' }],
+    // Before CC. A video with no captions hides that button, so settings is the next anchor.
+    youtube: [
+      { scope: '#movie_player', anchor: '.ytp-right-controls .ytp-subtitles-button' },
+      { scope: '#movie_player', anchor: '.ytp-right-controls .ytp-settings-button' }
+    ],
     netflix: [{ anchor: '[data-uia="control-audio-subtitle"]', peer: '[data-uia^="control-fullscreen"]' }],
     prime: [
       {

@@ -2,6 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import { chromium } from 'playwright';
 
 const extension = fileURLToPath(new URL('../extension', import.meta.url));
@@ -34,6 +35,67 @@ before(async () => {
   id = (await browser.send('Extensions.getExtensions')).extensions.find((e) => e.path === extension).id;
 });
 after(async () => await context?.close());
+
+test('the fetch observer passes extension resources through and skips extension responses', async () => {
+  const extensionURL = 'chrome-extension://example/_locales/en/messages.json';
+  let inspected = false;
+  const response = {
+    ok: true,
+    url: extensionURL,
+    get headers() {
+      inspected = true;
+      return new Headers();
+    }
+  };
+  const original = Promise.resolve(response);
+  const window = { fetch: () => original };
+  const source = await readFile(new URL('../extension/observe.js', import.meta.url), 'utf8');
+  runInNewContext(source, {
+    window,
+    location: new URL(serviceURL.prime),
+    URL,
+    Request,
+    document: { addEventListener() {} },
+    XMLHttpRequest: class { open() {} }
+  });
+
+  for (const input of [extensionURL, new URL(extensionURL), new Request(extensionURL)]) {
+    assert.equal(window.fetch(input), original);
+  }
+  assert.equal(await window.fetch('/redirect'), response);
+  assert.equal(inspected, false);
+});
+
+test('Taigi track names are replaced whole in any browser language, and untagged tracks name no language', async () => {
+  const formats = (await readFile(new URL('../extension/formats.js', import.meta.url), 'utf8')) + ';globalThis.F = IntertitleFormats;';
+  for (const language of ['en', 'de', 'zh-TW', 'ja', 'fr', 'es', 'ko']) {
+    const world = { navigator: { language }, Intl, TextDecoder, URL };
+    runInNewContext(formats, world);
+    const local = (code) => new Intl.DisplayNames([language], { type: 'language' }).of(code);
+    for (const [code, label, expected] of [
+      ['nan-TW', 'Min Nan Chinese (Taiwan)', 'Taigi'],
+      ['nan-TW', 'Min Nan Chinese (Taiwan) - POJ', 'Taigi - POJ'],
+      ['nan', '閩南語 (台灣)', 'Taigi'],
+      ['nan', '閩南語（台灣）', 'Taigi'],
+      ['nan-TW', local('nan-TW'), 'Taigi'],
+      ['nan', local('nan') + ' - POJ', 'Taigi - POJ'],
+      ['nan-TW', '台語漢字', '台語漢字'],
+      ['zh-TW', 'Chinese (Taiwan)', 'Chinese (Taiwan)']
+    ])
+      assert.equal(world.F.trackName(code, label), expected, language + ': ' + label);
+  }
+
+  const prefs = (await readFile(new URL('../extension/prefs.js', import.meta.url), 'utf8')) + ';globalThis.P = IntertitlePrefs;';
+  const world = {
+    navigator: { language: 'en' },
+    Intl,
+    chrome: { storage: { local: { get: async () => ({}), set: async () => {}, onChanged: { addListener() {} } } } }
+  };
+  runInNewContext(prefs, world);
+  // DASH gives a track without a language the code und. It is not a language to save or to match.
+  for (const code of ['und', 'zxx', 'mul', 'mis', 'und-Latn']) assert.equal(world.P.normalize(code), '', code);
+  assert.deepEqual(['en-US', 'zh-TW', 'nb', 'nan-Latn'].map(world.P.normalize), ['en', 'zh-Hant', 'no', 'nan']);
+});
 
 function vtt(lang, start = 0, localMap = '') {
   const cue = (s) => '00:00:' + String(s).padStart(2, '0') + '.000';
@@ -162,11 +224,13 @@ function fixture(service) {
   }
   return { files, script };
 }
-async function open(page, tab = 'Tracks') {
+async function open(page, tab = 'This video') {
   await page.bringToFront();
-  await page.getByRole('button', { name: 'LingoByLine menu' }).click();
-  await page.getByRole('button', { name: 'Open settings' }).click();
-  await page.getByRole('dialog', { name: 'LingoByLine settings' }).waitFor();
+  const settings = page.getByRole('dialog', { name: 'LingoByLine settings' });
+  if (!(await settings.isVisible())) {
+    await page.getByRole('button', { name: 'LingoByLine options' }).click();
+    await settings.waitFor();
+  }
   if (tab) await page.getByRole('tab', { name: tab }).click();
 }
 async function openFromExtension(page, tab = 'tracks') {
@@ -187,6 +251,10 @@ const prefKeys = [
   'visibility.second',
   'autoPause',
   'transcript.open',
+  'shortcuts.enabled',
+  'words.enabled',
+  'words.language',
+  'onboarding.done',
   ...['previous', 'next', 'repeat', 'toggle', 'first', 'second', 'autoPause', 'transcript'].map((a) => 'shortcut.' + a)
 ];
 async function setPrefs(prefs = {}, reset = true) {
@@ -200,7 +268,8 @@ async function setPrefs(prefs = {}, reset = true) {
   );
 }
 async function load(service, custom, { prefs, settings = true, url = serviceURL[service] } = {}) {
-  await setPrefs(prefs);
+  // The first-run card has its own test. Elsewhere it would cover the video.
+  await setPrefs({ 'onboarding.done': true, ...(settings ? { ['enabled.' + service]: true } : {}), ...prefs });
   const page = await context.newPage(),
     { files, script } = custom ?? fixture(service);
   page.setDefaultTimeout(6000);
@@ -242,12 +311,12 @@ for (const service of Object.keys(serviceURL))
   test(service + ' discovers provider languages and plays the selected tracks across seeks', async () => {
     const page = await load(service);
     try {
-      const first = page.getByLabel('First line', { exact: true }),
-        second = page.getByLabel('Second line', { exact: true });
+      const first = page.getByRole('combobox', { name: 'Line 1', exact: true }),
+        second = page.getByRole('combobox', { name: 'Line 2', exact: true });
       assert.deepEqual(await first.locator('option').allTextContents(), Object.values(tracks));
       await first.selectOption({ label: 'Español' });
       await second.selectOption({ label: 'Français' });
-      await page.getByRole('button', { name: 'Show subtitles' }).click();
+      await page.getByRole('button', { name: 'Apply to this video' }).click();
       await lines(page, ['es line 1', 'fr line 1']);
       await seek(page, 12);
       await lines(page, ['es line 2', 'fr line 2']);
@@ -255,8 +324,8 @@ for (const service of Object.keys(serviceURL))
       await lines(page, ['', '']);
       await seek(page, 2);
       await lines(page, ['es line 1', 'fr line 1']);
-      await open(page);
-      await page.getByRole('button', { name: 'Turn off' }).click();
+      await page.getByRole('button', { name: 'Close settings' }).click();
+      await page.getByRole('button', { name: 'LingoByLine', exact: true }).click();
       await lines(page, ['', '']);
     } finally {
       await page.close();
@@ -278,10 +347,10 @@ test('subtitle lines keep their positions when the other language appears or dis
     await page.getByRole('tab', { name: 'Appearance' }).click();
     await page.getByLabel('Second line size').press('End');
     await page.getByLabel('Distance from bottom').press('Home');
-    await page.getByRole('tab', { name: 'Tracks' }).click();
+    await page.getByRole('tab', { name: 'This video' }).click();
     const first = page.locator('.subs .line').first();
     const second = page.locator('.subs .line').last();
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await seek(page, 1);
     await lines(page, ['English', '']);
     const firstPosition = await first.boundingBox();
@@ -347,13 +416,14 @@ test('appearance previews changes, updates playing subtitles and persists across
   let other;
   try {
     const appearance = page.getByRole('tab', { name: 'Appearance' });
-    const tracksTab = page.getByRole('tab', { name: 'Tracks' });
+    const tracksTab = page.getByRole('tab', { name: 'This video' });
     const firstSize = page.getByLabel('First line size');
     const firstColor = page.getByLabel('First line color');
     const preview = page.locator('.preview .cue').first();
     const overlay = page.locator('.subs .line').first();
 
     await tracksTab.press('ArrowRight');
+    await page.getByRole('tab', { name: 'General' }).press('ArrowRight');
     assert.equal(await appearance.getAttribute('aria-selected'), 'true');
     await firstSize.press('End');
     await firstColor.fill('#ffcd38');
@@ -369,7 +439,7 @@ test('appearance previews changes, updates playing subtitles and persists across
 
     await page.getByRole('button', { name: 'Done' }).click();
     await open(page);
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en line 1', 'fr line 1']);
     assert.equal(await overlay.evaluate((el) => getComputedStyle(el).color), 'rgb(255, 205, 56)');
 
@@ -416,12 +486,34 @@ test('appearance previews changes, updates playing subtitles and persists across
       const root = document.querySelector('#intertitles-controls').shadowRoot;
       return root.querySelector('#appearance-firstSize').value === '100' &&
         root.querySelector('#appearance-secondSize').value === '66' &&
-        getComputedStyle(root.querySelector('.subs .line')).color === 'rgb(255, 255, 255)';
+        getComputedStyle(root.querySelector('.subs .line:first-child')).color === 'rgb(248, 239, 233)' &&
+        getComputedStyle(root.querySelector('.subs .line:nth-child(2)')).color === 'rgb(198, 223, 181)';
     });
     await appearance.press('Escape');
     assert.equal(await page.getByRole('dialog', { name: 'LingoByLine settings' }).isVisible(), false);
   } finally {
     await other?.close();
+    await page.close();
+  }
+});
+
+test('the appearance sample keeps the frame proportions while the video is partly off screen', async () => {
+  const page = await load('netflix');
+  try {
+    await page.getByRole('tab', { name: 'Appearance' }).click();
+    const sample = () =>
+      page.locator('.preview .cue').first().evaluate((el) => {
+        const frame = el.closest('.preview').clientHeight;
+        return Math.round((parseFloat(getComputedStyle(el).fontSize) / frame) * 1000) / 10;
+      });
+    // 720 x 405 video: 19.44px text on a 405px frame.
+    await page.waitForFunction(() => document.querySelector('#intertitles-controls').style.getPropertyValue('--preview-font-ratio'));
+    assert.equal(await sample(), 4.8);
+    // Only a strip of the video stays on screen, as on a scrolled page or an unstarted YouTube video.
+    await page.locator('video[src]').evaluate((v) => (v.style.marginTop = '-350px'));
+    await page.waitForTimeout(400);
+    assert.equal(await sample(), 4.8);
+  } finally {
     await page.close();
   }
 });
@@ -436,8 +528,8 @@ test('a long lower cue fits in a small player at the smallest subtitle size', as
     await page.getByRole('tab', { name: 'Appearance' }).click();
     await page.getByLabel('Second line size').press('Home');
     await page.getByLabel('Distance from bottom').press('Home');
-    await page.getByRole('tab', { name: 'Tracks' }).click();
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('tab', { name: 'This video' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en line 1', text]);
     const cue = page.locator('.subs .line').last();
     const bounds = await cue.boundingBox();
@@ -552,35 +644,34 @@ async function playerWorld(page) {
   };
 }
 
-test('Advanced translation handles unavailable Chrome translation and discards late translations', async () => {
+test('Line 2 translation handles unavailable Chrome translation and discards late translations', async () => {
   const page = await load('prime');
   try {
     // Only the translation model is substituted. The extension, controls, network and video clock are real.
     const evaluate = await playerWorld(page);
     await evaluate('globalThis.Translator = undefined');
-    await page.getByText('Advanced translation', { exact: true }).click();
-    const translate = page.getByRole('checkbox', { name: 'Translate the second line with Chrome' });
-    const show = page.getByRole('button', { name: 'Show subtitles' });
-    await translate.check();
+    const translate = page.getByRole('combobox', { name: 'Line 2', exact: true });
+    const show = page.getByRole('button', { name: 'Apply to this video' });
+    await translate.selectOption({ label: 'Translate with Chrome…' });
     await page.getByText('Chrome’s built-in Translator is unavailable here.', { exact: false }).waitFor();
     assert.equal(await show.isDisabled(), true);
     await page.getByRole('button', { name: 'Use provider tracks' }).click();
-    assert.equal(await translate.isChecked(), false);
-    assert.equal(await page.getByLabel('Second line', { exact: true }).isVisible(), true);
+    assert.notEqual(await translate.inputValue(), ':translate');
+    assert.equal(await page.getByRole('combobox', { name: 'Line 2', exact: true }).isVisible(), true);
     assert.equal(await show.isEnabled(), true);
 
     await evaluate(`
       globalThis.Translator={availability:async ({sourceLanguage,targetLanguage})=>sourceLanguage==='es' && targetLanguage==='ja'?'available':'unavailable',
         create:async p=>({destroy(){},translate:async text=>{await new Promise(r=>setTimeout(r,480));return p.sourceLanguage+'>'+p.targetLanguage+' '+text;}})}
     `);
-    await translate.check();
+    await translate.selectOption({ label: 'Translate with Chrome…' });
     await page.getByText('Chrome has no available target for this source on this device.').waitFor();
     assert.equal(await show.isDisabled(), true);
     await page.getByLabel('Translate from').selectOption({ label: 'Español' });
     const target = page.getByLabel('Translate into');
     await page.waitForFunction(
       () =>
-        document.querySelector('#intertitles-controls').shadowRoot.querySelector('select[aria-label="Translate into"]').value ===
+        document.querySelector('#intertitles-controls').shadowRoot.querySelector('#input-translate-into').value ===
         'ja'
     );
     assert.equal(await target.locator('option').count(), 39);
@@ -605,9 +696,8 @@ test('provider fallback cancels a pending translation retry', async () => {
       availability: async () => 'available',
       create: async () => { throw new Error('Download failed'); }
     }`);
-    await page.getByText('Advanced translation', { exact: true }).click();
-    await page.getByRole('checkbox').check();
-    const show = page.getByRole('button', { name: 'Show subtitles' });
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'Translate with Chrome…' });
+    const show = page.getByRole('button', { name: 'Apply to this video' });
     const fallback = page.getByRole('button', { name: 'Use provider tracks' });
     await show.click();
     await fallback.waitFor();
@@ -623,7 +713,7 @@ test('provider fallback cancels a pending translation retry', async () => {
     assert.equal(await page.locator('body').getAttribute('data-retry-aborted'), 'true');
     await evaluate('finishRetry()');
     await page.locator('body[data-retry-destroyed]').waitFor();
-    assert.equal(await page.getByLabel('Second line', { exact: true }).isVisible(), true);
+    assert.equal(await page.getByRole('combobox', { name: 'Line 2', exact: true }).isVisible(), true);
     await show.click();
     await lines(page, ['en line 1', 'fr line 1']);
   } finally {
@@ -647,9 +737,8 @@ test('translation completion and failure preserve focus and the first subtitle',
         });
       })
     }`);
-    await page.getByText('Advanced translation', { exact: true }).click();
-    await page.getByRole('checkbox').check();
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'Translate with Chrome…' });
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await page.getByRole('tab', { name: 'Appearance' }).click();
     const slider = page.getByRole('slider', { name: 'First line size' });
     await slider.focus();
@@ -672,8 +761,135 @@ test('translation completion and failure preserve focus and the first subtitle',
   }
 });
 
-test('a failed translation stops requesting segments from its source track', async () => {
+test('a short finished subtitle playlist is translated in one request, including cues beyond the playhead', async () => {
   const disney = fixture('disney');
+  disney.files['/es-2.vtt'] = disney.files['/es-2.vtt'].replace('es line 2', 'es line 1');
+  const page = await load('disney', disney);
+  try {
+    const evaluate = await playerWorld(page);
+    await evaluate(`
+      globalThis.requests = [];
+      globalThis.Translator = {
+        availability: async () => 'available',
+        create: async () => ({
+          destroy() {},
+          translate: async text => {
+            requests.push(text);
+            return '⟦1⟧ first translation ⟦2⟧ second translation';
+          }
+        })
+      };
+    `);
+    await seek(page, 9);
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'Translate with Chrome…' });
+    await page.getByLabel('Translate from').selectOption({ label: 'Español' });
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
+    await page.waitForFunction(() => document.documentElement.classList.contains('intertitles-active'));
+    await lines(page, ['', '']);
+    // A line that plays before the track is done would be translated on its own.
+    await page.getByText('Translating the subtitle track…').waitFor({ state: 'hidden' });
+    await seek(page, 12);
+    await lines(page, ['en line 2', 'second translation']);
+    await seek(page, 2);
+    await lines(page, ['en line 1', 'first translation']);
+    assert.deepEqual(JSON.parse(await evaluate('JSON.stringify(requests)')), ['⟦1⟧ es line 1\n⟦2⟧ es line 1']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a long track is translated in batches from the playhead, and lines play translated meanwhile', async () => {
+  const prime = fixture('prime');
+  const stamp = (t) => '00:00:' + t.toFixed(3).padStart(6, '0');
+  // 100 cues of 0.18 s. One request holds 40 of them.
+  const cues = (word) =>
+    'WEBVTT\n\n' +
+    Array.from({ length: 100 }, (_, i) => stamp(i * 0.18) + ' --> ' + stamp(i * 0.18 + 0.18) + '\n' + word + ' ' + (i + 1)).join('\n\n') +
+    '\n';
+  prime.files['/en.vtt'] = cues('cue');
+  prime.files['/es.vtt'] = cues('cue');
+  const page = await load('prime', prime);
+  try {
+    const evaluate = await playerWorld(page);
+    await evaluate(`
+      globalThis.requests = [];
+      globalThis.release = [];
+      globalThis.Translator = {
+        availability: async () => 'available',
+        create: async () => ({
+          destroy() {},
+          translate: async (text) => {
+            requests.push(text);
+            // Batches wait to be released. A single line answers at once.
+            if (text.startsWith('⟦')) await new Promise((resolve) => release.push(resolve));
+            return text.replaceAll('cue', 'tr');
+          }
+        })
+      };
+    `);
+    // Cue 91 plays from 16.2 s.
+    await seek(page, 16.29);
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'Translate with Chrome…' });
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
+    // The whole track is still waiting, and the line that is playing already has its translation.
+    await lines(page, ['cue 91', 'tr 91']);
+    const requests = async () => JSON.parse(await evaluate('JSON.stringify(requests)'));
+    const batches = async () => (await requests()).filter((text) => text.startsWith('⟦'));
+    assert.deepEqual((await requests()).filter((text) => !text.startsWith('⟦')), ['cue 91']);
+    // The batch around the playhead goes first, then the rest of the track.
+    assert.equal((await batches()).length, 1);
+    assert.ok((await batches())[0].startsWith('⟦1⟧ cue 81\n'));
+    assert.equal((await batches())[0].split('\n').length, 20);
+    for (let i = 0; i < 3; i++) {
+      for (let tries = 0; !(await evaluate('release.length > ' + i)); tries++) {
+        assert.ok(tries < 60, 'batch ' + (i + 1) + ' was not requested');
+        await page.waitForTimeout(50);
+      }
+      await evaluate('release[' + i + ']()');
+    }
+    await page.getByText('Translating the subtitle track…').waitFor({ state: 'hidden' });
+    assert.deepEqual((await batches()).map((text) => [text.split('\n')[0], text.split('\n').length]), [
+      ['⟦1⟧ cue 81', 20],
+      ['⟦1⟧ cue 1', 40],
+      ['⟦1⟧ cue 41', 40]
+    ]);
+    // Lines from the finished track need no request of their own.
+    await seek(page, 1.9);
+    await lines(page, ['cue 11', 'tr 11']);
+    assert.equal((await requests()).length, 4);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a track that fails after its translation stopped offers Rescan', async () => {
+  const disney = fixture('disney');
+  delete disney.files['/en-2.vtt'];
+  const page = await load('disney', disney);
+  try {
+    const evaluate = await playerWorld(page);
+    await evaluate(`globalThis.Translator = {
+      availability: async () => 'available',
+      create: async () => ({ destroy() {}, translate: async () => { throw Error('Session ended'); } })
+    }`);
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'Translate with Chrome…' });
+    await page.getByLabel('Translate from').selectOption({ label: 'Español' });
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
+    await page.getByRole('button', { name: 'Use provider tracks' }).waitFor();
+    await lines(page, ['en line 1', '']);
+    assert.equal(await page.getByRole('button', { name: 'Rescan' }).isVisible(), false);
+    // Line 1's next segment cannot be loaded. That is a track problem, not a translation one.
+    await seek(page, 12);
+    await page.getByRole('button', { name: 'Rescan' }).waitFor();
+    await lines(page, ['', '']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a failed translation stops requesting segments from its live source track', async () => {
+  const disney = fixture('disney');
+  disney.files['/es.m3u8'] = disney.files['/es.m3u8'].replace('#EXT-X-ENDLIST', '');
   disney.files['/es-2.vtt'] = 'Unreadable subtitle segment';
   const page = await load('disney', disney);
   try {
@@ -686,16 +902,15 @@ test('a failed translation stops requesting segments from its source track', asy
       availability: async () => 'available',
       create: async () => ({ destroy() {}, translate: async () => { throw Error('Session ended'); } })
     }`);
-    await page.getByText('Advanced translation', { exact: true }).click();
-    await page.getByRole('checkbox').check();
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'Translate with Chrome…' });
     await page.getByLabel('Translate from').selectOption({ label: 'Español' });
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await page.getByRole('button', { name: 'Use provider tracks' }).waitFor();
     await lines(page, ['en line 1', '']);
     await seek(page, 12);
     await lines(page, ['en line 2', '']);
     assert.equal(requestedSecondSegment, false);
-    assert.ok(await page.getByRole('button', { name: 'Turn off' }).isVisible());
+    assert.ok(await page.getByRole('button', { name: 'Use defaults' }).isVisible());
     assert.equal(await page.getByText('Chrome translation stopped.', { exact: false }).isVisible(), true);
   } finally {
     await page.close();
@@ -716,7 +931,7 @@ test('Netflix resolves lazy subtitle URLs in sequence and restores the player se
   `
   });
   try {
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en line 1', 'fr line 1']);
     assert.equal(await page.locator('body').getAttribute('data-active'), 'off');
   } finally {
@@ -724,7 +939,7 @@ test('Netflix resolves lazy subtitle URLs in sequence and restores the player se
   }
 });
 
-test('native tracks restore their original modes and a new title clears its predecessor', async () => {
+test('native tracks keep a custom pair on the next title and restore their modes with the defaults', async () => {
   const page = await load('disney', {
     files: {},
     script: `
@@ -733,14 +948,56 @@ test('native tracks restore their original modes and a new title clears its pred
   `
   }, { prefs: { 'lang.first': 'ja', 'lang.second': 'ko' } });
   try {
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en', 'es']);
+    // The next title has the same two languages, so the pair goes with it.
     await page.evaluate(() => history.pushState({}, '', '/play/next'));
+    await page.getByText('Custom, kept from earlier in this tab').waitFor();
+    await lines(page, ['en', 'es']);
+    // The defaults match nothing here: the pair is dropped and the player's own tracks return.
+    await page.getByRole('button', { name: 'Use defaults' }).click();
+    await page.getByText('Following defaults').waitFor();
     await lines(page, ['', '']);
     assert.deepEqual(await page.locator('video').evaluate((v) => [...v.textTracks].map((t) => t.mode)), [
       'showing',
       'disabled'
     ]);
+    await page.evaluate(() => history.pushState({}, '', '/play/third'));
+    await page.waitForTimeout(1500);
+    await lines(page, ['', '']);
+    await page.getByText('Following defaults').waitFor();
+  } finally {
+    await page.close();
+  }
+});
+
+test('a custom pick on native tracks is found again when the player replaces its video', async () => {
+  const page = await load('disney', {
+    files: {},
+    script: `
+    window.addTracks = (v) => { for (const lang of ['en','es']) { const t = v.addTextTrack('subtitles', lang, lang);
+      t.addCue(new VTTCue(0, 8, lang)); t.mode = 'disabled'; } };
+    addTracks(document.querySelector('video'));
+  `
+  }, { prefs: { 'lang.first': 'ja', 'lang.second': 'ko' } });
+  try {
+    const first = page.getByRole('combobox', { name: 'Line 1', exact: true });
+    await first.selectOption({ label: 'es' });
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'en' });
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
+    await lines(page, ['es', 'en']);
+    // The new video brings new track objects, which get new ids.
+    await page.evaluate(() => {
+      const old = document.querySelector('video');
+      const next = old.cloneNode();
+      old.replaceWith(next);
+      addTracks(next);
+    });
+    await page.waitForFunction(() => document.querySelector('video[src]').readyState >= 2);
+    await page.waitForFunction(() => [...document.querySelector('video').textTracks].every((t) => t.mode === 'hidden'));
+    await lines(page, ['es', 'en']);
+    await page.getByText('Custom for this video').waitFor();
+    assert.equal(await first.locator('option:checked').textContent(), 'es');
   } finally {
     await page.close();
   }
@@ -776,9 +1033,10 @@ test('a Netflix trailer dialog receives settings clicks and uses current textTra
   try {
     // A title page is not the player: no toggle, but the popup can still open settings.
     await page.waitForTimeout(1200);
-    assert.equal(await page.getByRole('button', { name: 'LingoByLine menu' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'LingoByLine options' }).count(), 0);
     await openFromExtension(page);
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Turn on', exact: true }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en line 1', 'fr line 1']);
     const videoBounds = await page.locator('video[src]').boundingBox();
     const first = await page.locator('.subs .line').first().boundingBox();
@@ -801,7 +1059,7 @@ test('Disney subtitle segments use its content playhead after an ad timeline off
     ";document.querySelector('video').__reactFiber$fixture={memoizedProps:{player:{seek(){},timeline:{info:{playheadPositionMs:12000}}}}};";
   const page = await load('disney', disney);
   try {
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en line 2', 'fr line 2']);
   } finally {
     await page.close();
@@ -815,15 +1073,16 @@ test('Prime clears active captions when the next title on the same page reports 
   });
   const page = await load('prime', prime);
   try {
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en line 1', 'fr line 1']);
     await page.evaluate(() => fetch('/next/playerChromeResources?entityId=next').then((r) => r.json()));
     await lines(page, ['', '']);
     await open(page);
-    assert.deepEqual(await page.getByLabel('First line', { exact: true }).locator('option').allTextContents(), [
+    assert.deepEqual(await page.getByRole('combobox', { name: 'Line 1', exact: true }).locator('option').allTextContents(), [
       'No tracks found'
     ]);
-    assert.equal(await page.getByRole('button', { name: 'Show subtitles' }).isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: 'Apply to this video' }).isDisabled(), true);
+    await page.getByRole('button', { name: 'Rescan' }).waitFor();
   } finally {
     await page.close();
   }
@@ -889,15 +1148,20 @@ test('YouTube orders manual tracks before auto-generated rolling cues and keeps 
   const page = await load('youtube', { files, script });
   try {
     assert.equal(await page.locator('.panel-header small').textContent(), 'YouTube');
-    const first = page.getByLabel('First line', { exact: true });
-    const second = page.getByLabel('Second line', { exact: true });
+    const first = page.getByRole('combobox', { name: 'Line 1', exact: true });
+    const second = page.getByRole('combobox', { name: 'Line 2', exact: true });
     assert.deepEqual(await first.locator('option').allTextContents(), [
       'Français',
       'English (auto-generated)',
       '日本語 · Auto'
     ]);
+    // On for YouTube with no languages chosen: nothing to show, so YouTube's own captions stay.
+    assert.equal(
+      await page.locator('.ytp-caption-window-container').evaluate((el) => getComputedStyle(el).visibility),
+      'visible'
+    );
     await second.selectOption({ label: 'English (auto-generated)' });
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
 
     await seek(page, 1);
     await lines(page, ['Bonjour', 'use <div class="box">']);
@@ -913,11 +1177,11 @@ test('YouTube orders manual tracks before auto-generated rolling cues and keeps 
     await seek(page, 5);
     await open(page);
     await second.selectOption({ label: '日本語 · Auto' });
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['Bonjour\nÀ tous', 'こんにちは']);
 
-    await open(page);
-    await page.getByRole('button', { name: 'Turn off' }).click();
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    await page.getByRole('button', { name: 'LingoByLine', exact: true }).click();
     assert.equal(
       await page.locator('.ytp-caption-window-container').evaluate((el) => getComputedStyle(el).visibility),
       'visible'
@@ -970,7 +1234,7 @@ test('YouTube keeps captions across page scroll, switches /watch?v= videos, hide
   const page = await load('youtube', yt, { prefs: { 'lang.first': 'ja', 'lang.second': 'ko' } });
   let popup;
   try {
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en line 1', 'fr line 1']);
 
     await page.evaluate(() => window.scrollTo(0, 1400));
@@ -987,6 +1251,8 @@ test('YouTube keeps captions across page scroll, switches /watch?v= videos, hide
     await page.evaluate(() => history.replaceState({}, '', '/watch?v=101&t=2s'));
     await lines(page, ['en line 1', 'fr line 1']);
 
+    await setPrefs({ 'lang.first': 'es', 'lang.second': 'en' }, false);
+    await lines(page, ['en line 1', 'fr line 1']);
     await page.evaluate(async () => {
       const next = fetch('/youtubei/v1/player');
       document.dispatchEvent(new Event('intertitles:scan'));
@@ -994,16 +1260,13 @@ test('YouTube keeps captions across page scroll, switches /watch?v= videos, hide
       window.dispatchEvent(new Event('yt-navigate-finish'));
       await (await next).json();
     });
-    await lines(page, ['', '']);
-    await open(page);
-    assert.deepEqual(await page.getByLabel('First line', { exact: true }).locator('option').allTextContents(), [
-      'English',
-      'Español'
-    ]);
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
-    await lines(page, ['next en', 'next es']);
+    await lines(page, ['next es', 'next en']);
+    await page.getByText('Following defaults').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Use defaults' }).isVisible(), false);
+    const first = page.getByRole('combobox', { name: 'Line 1', exact: true });
+    assert.deepEqual(await first.locator('option').allTextContents(), ['English', 'Español']);
+    assert.equal(await first.locator('option:checked').textContent(), 'Español');
 
-    await open(page);
     await page.evaluate(() => {
       history.pushState({}, '', '/');
       window.dispatchEvent(new Event('yt-navigate-finish'));
@@ -1110,7 +1373,7 @@ test('YouTube resolves empty timedtext responses after async captions module loa
     r.fulfill({ status: 429, contentType: 'application/json', body: '{"error":"rate limit"}' })
   );
   try {
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['en signed', 'fr signed']);
     assert.equal(await page.locator('body').getAttribute('data-caption-state'), 'off');
     assert.equal(
@@ -1136,7 +1399,7 @@ test('an enabled service starts the default languages automatically and the togg
   try {
     await lines(page, ['fr line 1', 'en line 1']);
     assert.equal(await dialogVisible(page), false);
-    const toggle = page.getByRole('button', { name: 'LingoByLine subtitles' });
+    const toggle = page.getByRole('button', { name: 'LingoByLine', exact: true });
     assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
     await toggle.click();
     await lines(page, ['', '']);
@@ -1163,22 +1426,132 @@ test('a second tab follows the stored switch and default-language changes', asyn
   }
 });
 
-test('the first manual choice becomes the default pair and switches the service on', async () => {
-  const page = await load('disney');
+test('current-video changes require explicit enablement and can be saved as defaults', async () => {
+  const page = await load('disney', undefined, { prefs: { 'enabled.disney': false } });
   try {
-    await page.getByLabel('First line', { exact: true }).selectOption({ label: 'Español' });
-    await page.getByLabel('Second line', { exact: true }).selectOption({ label: 'English' });
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    const first = page.getByRole('combobox', { name: 'Line 1', exact: true });
+    const second = page.getByRole('combobox', { name: 'Line 2', exact: true });
+    const apply = page.getByRole('button', { name: 'Apply to this video' });
+    await page.getByRole('tab', { name: 'This video', selected: true }).waitFor();
+    assert.equal(await apply.isDisabled(), true);
+    await first.selectOption({ label: 'Español' });
+    await second.selectOption({ label: 'English' });
+    assert.equal(await apply.isDisabled(), true);
+    assert.deepEqual(await stored(['enabled.disney', 'lang.first', 'lang.second']), { 'enabled.disney': false });
+
+    await page.getByRole('button', { name: 'Turn on', exact: true }).click();
+    await apply.click();
     await lines(page, ['es line 1', 'en line 1']);
-    assert.deepEqual(await stored(['enabled.disney', 'lang.first', 'lang.second']), {
-      'enabled.disney': true,
-      'lang.first': 'es',
-      'lang.second': 'en'
-    });
-    await open(page, 'General');
+    await page.getByText('Custom for this video').waitFor();
+    await page.getByText('Español · Disney+ subtitles').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Rescan' }).isVisible(), false);
+    assert.deepEqual(await stored(['enabled.disney', 'lang.first', 'lang.second']), { 'enabled.disney': true });
+
+    await page.getByRole('button', { name: 'Save languages as defaults' }).click();
+    await page.getByText('Default languages saved.').waitFor();
+    assert.deepEqual(await stored(['lang.first', 'lang.second']), { 'lang.first': 'es', 'lang.second': 'en' });
+    await page.getByRole('tab', { name: 'General' }).click();
     assert.equal(await page.getByLabel('Learning language · line 1').inputValue(), 'es');
     await page.getByRole('button', { name: 'Swap lines' }).click();
+    await lines(page, ['es line 1', 'en line 1']);
+    const note = page.getByText('This video uses a custom selection and ignores these languages.');
+    await note.waitFor();
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    await open(page);
+    assert.equal(await first.locator('option:checked').textContent(), 'Español');
+    await page.getByRole('button', { name: 'Use defaults' }).click();
+    // The button hides itself and Line 1 is loading. Focus stays inside the dialog.
+    assert.ok(
+      await page.locator('#intertitles-controls').evaluate((el) => el.shadowRoot.querySelector('.panel').contains(el.shadowRoot.activeElement))
+    );
     await lines(page, ['en line 1', 'es line 1']);
+    await page.getByText('Following defaults').waitFor();
+    assert.equal(await first.locator('option:checked').textContent(), 'English');
+
+    // One line can be saved as the default too.
+    await second.selectOption({ label: 'None' });
+    await apply.click();
+    await lines(page, ['en line 1', '']);
+    await page.getByRole('button', { name: 'Save languages as defaults' }).click();
+    await page.getByText('Default languages saved.').waitFor();
+    assert.deepEqual(await stored(['lang.first', 'lang.second']), { 'lang.first': 'en', 'lang.second': '' });
+    await page.getByRole('tab', { name: 'General' }).click();
+    assert.equal(await page.getByLabel('Native language · line 2').locator('option:checked').textContent(), 'None');
+    assert.equal(await page.getByRole('button', { name: 'Swap lines' }).isDisabled(), true);
+
+    // General offers the way back while the video is custom.
+    await note.waitFor();
+    await page.getByRole('button', { name: 'Use defaults' }).click();
+    await note.waitFor({ state: 'hidden' });
+    await lines(page, ['en line 1', '']);
+    await page.getByRole('tab', { name: 'This video' }).click();
+    await page.getByText('Following defaults').waitFor();
+  } finally {
+    await page.close();
+  }
+});
+
+test('a custom pair follows its tab across a reload and to later titles that have its languages', async () => {
+  const prime = fixture('prime');
+  // Titles that load in place, each with its own subtitle files.
+  const title = (name, langs) => {
+    for (const lang of langs) prime.files['/' + name + '-' + lang + '.vtt'] = vtt(name + ' ' + lang);
+    prime.files['/' + name + '/playerChromeResources'] = JSON.stringify({
+      resources: {
+        playbackResources: {
+          subtitleUrls: langs.map((lang) => ({
+            languageCode: lang,
+            displayName: tracks[lang],
+            url: new URL('/' + name + '-' + lang + '.vtt', serviceURL.prime).href
+          })),
+          forcedNarrativeUrls: []
+        }
+      }
+    });
+  };
+  title('second', ['en', 'es', 'fr']);
+  title('third', ['en', 'fr']);
+  title('fourth', ['en', 'es', 'fr']);
+  const play = (page, name) =>
+    page.evaluate((name) => fetch('/' + name + '/playerChromeResources?entityId=' + name).then((r) => r.json()), name);
+  const page = await load('prime', prime, { prefs: { 'lang.first': 'fr', 'lang.second': 'en' } });
+  try {
+    const apply = page.getByRole('button', { name: 'Apply to this video' });
+    await lines(page, ['fr line 1', 'en line 1']);
+    await page.getByText('Following defaults').waitFor();
+    // The form shows what is playing, so there is nothing to apply.
+    assert.equal(await apply.isDisabled(), true);
+    await page.getByRole('combobox', { name: 'Line 1', exact: true }).selectOption({ label: 'Español' });
+    assert.equal(await apply.isDisabled(), false);
+    await apply.click();
+    await lines(page, ['es line 1', 'en line 1']);
+    await page.getByText('Custom for this video').waitFor();
+    assert.equal(await apply.isDisabled(), true);
+
+    await page.reload();
+    await lines(page, ['es line 1', 'en line 1']);
+    await open(page);
+    await page.getByText('Custom, kept from earlier in this tab').waitFor();
+    assert.ok(await page.getByRole('button', { name: 'Use defaults' }).isVisible());
+
+    await play(page, 'second');
+    await lines(page, ['second es line 1', 'second en line 1']);
+    await page.getByText('Custom, kept from earlier in this tab').waitFor();
+
+    // A title without Spanish follows the defaults. The pair returns with the next title that has it.
+    await play(page, 'third');
+    await lines(page, ['third fr line 1', 'third en line 1']);
+    await page.getByText('Following defaults').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Use defaults' }).isVisible(), false);
+    await play(page, 'fourth');
+    await lines(page, ['fourth es line 1', 'fourth en line 1']);
+    await page.getByText('Custom, kept from earlier in this tab').waitFor();
+
+    // Use defaults ends it for this tab, reloads included.
+    await page.getByRole('button', { name: 'Use defaults' }).click();
+    await lines(page, ['fourth fr line 1', 'fourth en line 1']);
+    await page.reload();
+    await lines(page, ['fr line 1', 'en line 1']);
   } finally {
     await page.close();
   }
@@ -1196,6 +1569,103 @@ test('missing defaults ask for languages, and a missing track asks to choose wit
     await page.getByLabel('Learning language · line 1').selectOption('ja');
     await page.getByText('This title has no Japanese subtitles.').waitFor();
     await lines(page, ['', '']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('Taigi is a default language, matches nan tracks and is never a translation target', async () => {
+  const langs = ['nan-Latn', 'en'];
+  const files = {
+    '/movie.mpd':
+      '<MPD mediaPresentationDuration="PT20S"><Period>' +
+      langs
+        .map(
+          (lang) =>
+            '<AdaptationSet lang="' +
+            lang +
+            '" mimeType="text/vtt"><SegmentTemplate media="$RepresentationID$-$Number$.vtt"><SegmentTimeline><S d="10" r="1"/></SegmentTimeline></SegmentTemplate><Representation id="' +
+            lang +
+            '"/></AdaptationSet>'
+        )
+        .join('') +
+      '</Period></MPD>'
+  };
+  for (const lang of langs)
+    for (const i of [1, 2]) files['/' + lang + '-' + i + '.vtt'] = 'WEBVTT\n\n00:00:00.000 --> 00:00:08.000\n' + lang + ' line ' + i;
+  const script =
+    'const xhr=new XMLHttpRequest();xhr.open("GET","/movie.mpd");xhr.responseType="arraybuffer";xhr.send();';
+  const page = await load('hbo', { files, script }, {
+    prefs: { 'enabled.hbo': true, 'lang.first': 'nan', 'lang.second': 'en' },
+    settings: false
+  });
+  const popup = await context.newPage();
+  try {
+    await lines(page, ['nan-Latn line 1', 'en line 1']);
+    await open(page);
+    const line1 = page.getByRole('combobox', { name: 'Line 1', exact: true });
+    assert.equal(await line1.locator('option:checked').textContent(), 'Taigi (Latin)');
+    await page.getByRole('tab', { name: 'General' }).click();
+    assert.equal(await page.getByLabel('Learning language · line 1').locator('option:checked').textContent(), 'Taigi');
+    await page.getByRole('button', { name: 'Close settings' }).click();
+
+    // A title without Taigi subtitles shows line 1 alone: Chrome has no Taigi translator.
+    await setPrefs({ 'lang.first': 'en', 'lang.second': 'nan' }, false);
+    await lines(page, ['en line 1', 'nan-Latn line 1']);
+    await page.close();
+    const other = await load('prime', undefined, {
+      prefs: { 'enabled.prime': true, 'lang.first': 'fr', 'lang.second': 'nan' },
+      settings: false
+    });
+    try {
+      await other.getByText('This title has no Taigi subtitles.', { exact: true }).waitFor();
+      await lines(other, ['fr line 1', '']);
+      await open(other);
+      await other.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption(':translate');
+      const targets = other.getByRole('combobox', { name: 'Translate into' });
+      await targets.locator('option').first().waitFor({ state: 'attached' });
+      assert.equal(await targets.locator('option[value="nan"]').count(), 0);
+    } finally {
+      await other.close();
+    }
+
+    // The lists offer Taigi before it is chosen or seen in a title.
+    await setPrefs({ 'lang.first': 'fr', 'lang.second': 'en' }, false);
+    await popup.goto('chrome-extension://' + id + '/popup.html');
+    assert.equal(await popup.getByLabel('Native language · line 2').locator('option[value="nan"]').textContent(), 'Taigi');
+  } finally {
+    await popup.close();
+    await page.close();
+  }
+});
+
+test('site names for Taigi tracks read Taigi, and the uploader\'s own track names are kept', async () => {
+  const names = ['Min Nan Chinese (Taiwan)', 'Min Nan Chinese (Taiwan) - POJ', '閩南語 (台灣)', '台語漢字'];
+  const captionTracks = [
+    ...names.map((text, i) => ({
+      languageCode: i === 2 ? 'nan' : 'nan-TW',
+      vssId: '.nan.' + i,
+      name: { simpleText: text },
+      baseUrl: 'https://www.youtube.com/api/timedtext?v=101&lang=nan-TW&name=' + i
+    })),
+    { languageCode: 'zh-TW', vssId: '.zh-TW', name: { simpleText: 'Chinese (Taiwan)' }, baseUrl: 'https://www.youtube.com/api/timedtext?v=101&lang=zh-TW' }
+  ];
+  const script =
+    "const p=document.createElement('div');p.id='movie_player';const v=document.querySelector('video');v.before(p);p.append(v);" +
+    'window.ytInitialPlayerResponse=' +
+    JSON.stringify({ videoDetails: { videoId: '101' }, captions: { playerCaptionsTracklistRenderer: { captionTracks } } }) +
+    ';';
+  const page = await load('youtube', { files: {}, script });
+  try {
+    const line1 = page.getByRole('combobox', { name: 'Line 1', exact: true });
+    await line1.locator('option').nth(4).waitFor({ state: 'attached' });
+    assert.deepEqual(await line1.locator('option').allTextContents(), [
+      'Taigi',
+      'Taigi - POJ',
+      'Taigi',
+      '台語漢字',
+      'Chinese (Taiwan)'
+    ]);
   } finally {
     await page.close();
   }
@@ -1221,8 +1691,12 @@ test('line 2 falls back to Chrome translation, and a pack download waits for a c
     await page.getByRole('button', { name: 'Translate', exact: true }).click();
     await lines(page, ['fr line 1', 'ja:fr line 1']);
     assert.equal(await evaluate('created'), 1);
+    await open(page);
+    await page.getByText('Japanese · Chrome translation', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('combobox', { name: 'Line 2', exact: true }).inputValue(), ':translate');
+    await page.getByRole('button', { name: 'Close settings' }).click();
 
-    await page.getByRole('button', { name: 'LingoByLine subtitles' }).click();
+    await page.getByRole('button', { name: 'LingoByLine', exact: true }).click();
     await lines(page, ['', '']);
     await evaluate(`globalThis.state = 'available'`);
     await setPrefs({ 'enabled.prime': true }, false);
@@ -1232,7 +1706,7 @@ test('line 2 falls back to Chrome translation, and a pack download waits for a c
   }
 });
 
-test('line visibility switches from the quick menu and is stored', async () => {
+test('line visibility switches from settings and is stored', async () => {
   const page = await load('prime', undefined, {
     prefs: { 'enabled.prime': true, 'lang.first': 'fr', 'lang.second': 'en', 'visibility.second': 'bogus' },
     settings: false
@@ -1241,7 +1715,8 @@ test('line visibility switches from the quick menu and is stored', async () => {
     await lines(page, ['fr line 1', 'en line 1']);
     const host = page.locator('#intertitles-controls');
     assert.equal(await host.getAttribute('data-second'), 'show');
-    await page.getByRole('button', { name: 'LingoByLine menu' }).click();
+    await page.getByRole('button', { name: 'LingoByLine options' }).click();
+    await page.getByRole('tab', { name: 'General' }).click();
     await page.getByRole('radio', { name: 'Line 1 hide' }).check();
     await page.getByRole('radio', { name: 'Line 2 blur' }).check();
     assert.equal(await host.getAttribute('data-first'), 'hide');
@@ -1253,34 +1728,198 @@ test('line visibility switches from the quick menu and is stored', async () => {
       'visibility.first': 'hide',
       'visibility.second': 'blur'
     });
-    await page.keyboard.press('Escape');
-    assert.equal(await page.getByRole('dialog', { name: 'LingoByLine quick menu' }).isVisible(), false);
+    await page.getByRole('button', { name: 'Done' }).click();
+    assert.equal(await page.getByRole('dialog', { name: 'LingoByLine settings' }).isVisible(), false);
   } finally {
     await page.close();
   }
 });
 
-test('the toggle sits in the YouTube control bar and returns when the bar is rebuilt', async () => {
+test('the toggle sits before the YouTube CC button, shows its state and returns when the bar is rebuilt', async () => {
   const yt = fixture('youtube');
   yt.script += `
-    const bar = () => { const c = document.createElement('div'); c.className = 'ytp-right-controls';
-      c.innerHTML = '<button class="ytp-subtitles-button" style="width:48px;height:40px">CC</button><button class="ytp-fullscreen-button" style="width:48px;height:40px">FS</button>';
-      document.getElementById('movie_player').append(c); return c; };
-    window.rebuildBar = () => { document.querySelector('.ytp-right-controls').remove(); bar(); };
+    const bar = () => { const chrome = document.createElement('div'); chrome.className = 'ytp-chrome-controls';
+      chrome.style.cssText = 'position:relative;width:720px;height:48px';
+      const left = document.createElement('div'); left.className = 'ytp-left-controls';
+      left.style.cssText = 'display:flex;align-items:center;height:48px';
+      left.innerHTML = '<button class="ytp-play-button">Play</button><span class="ytp-time-display">0:00 / 1:00</span>';
+      const c = document.createElement('div'); c.className = 'ytp-right-controls';
+      c.style.cssText = 'position:absolute;right:0;top:0;display:flex;height:48px';
+      c.innerHTML = '<button class="ytp-subtitles-button" style="width:48px;height:48px">CC</button><button class="ytp-settings-button" style="width:48px;height:48px">Gear</button><button class="ytp-fullscreen-button" style="width:48px;height:48px">FS</button>';
+      const captionGroup = document.createElement('span'); captionGroup.style.display = 'flex';
+      captionGroup.append(c.querySelector('.ytp-subtitles-button'));
+      c.prepend(captionGroup);
+      chrome.append(left, c); document.getElementById('movie_player').append(chrome); return chrome; };
+    window.rebuildBar = () => { document.querySelector('.ytp-chrome-controls').remove(); bar(); };
     bar();
   `;
-  const page = await load('youtube', yt, { settings: false });
+  const page = await load('youtube', yt, { prefs: { 'lang.first': 'fr', 'lang.second': 'en' }, settings: false });
   try {
+    const toggle = page.locator('#intertitles-toggle');
+    const main = page.getByRole('button', { name: 'LingoByLine', exact: true });
     const placed = () =>
       page.waitForFunction(
-        () => document.querySelector('.ytp-subtitles-button')?.previousElementSibling?.id === 'intertitles-toggle'
+        () => document.querySelector('.ytp-right-controls .ytp-subtitles-button')?.previousElementSibling?.id === 'intertitles-toggle'
       );
+    const state = () => toggle.evaluate((el) => el.shadowRoot.querySelector('.group').dataset.state);
     await placed();
+    assert.equal(await page.locator('.ytp-left-controls #intertitles-toggle').count(), 0);
+    assert.equal(await toggle.getAttribute('data-native'), 'true');
+    // Sized from the site's own button, and no taller than the bar.
+    const box = await toggle.boundingBox();
+    assert.equal(Math.round(box.height), 48);
+    assert.equal(await state(), 'off');
+    assert.equal(await main.getAttribute('aria-pressed'), 'false');
+    assert.equal(await main.getAttribute('title'), 'Turn LingoByLine on');
+
+    await main.click();
+    await lines(page, ['fr line 1', 'en line 1']);
+    assert.equal(await state(), 'on');
+    assert.equal(await main.getAttribute('aria-pressed'), 'true');
+    assert.equal(await main.getAttribute('title'), 'Turn LingoByLine off');
+
+    // On with nothing to show: the title has no subtitles in the learning language.
+    await setPrefs({ 'lang.first': 'ja' }, false);
+    await page.getByText('This title has no Japanese subtitles.').waitFor();
+    assert.equal(await state(), 'waiting');
+    assert.equal(await main.getAttribute('aria-pressed'), 'true');
+    assert.equal(await main.getAttribute('title'), 'LingoByLine is on. This title has no Japanese subtitles.');
+
     await page.evaluate(() => window.rebuildBar());
     await placed();
-    await page.getByRole('button', { name: 'LingoByLine menu' }).click();
-    await page.getByRole('button', { name: 'Open settings' }).click();
-    await page.getByRole('dialog', { name: 'LingoByLine settings' }).waitFor();
+    assert.equal(await page.locator('.ytp-right-controls').getByRole('button', { name: 'CC' }).count(), 1);
+    await page.getByRole('button', { name: 'LingoByLine options' }).click();
+    const options = page.getByRole('dialog', { name: 'LingoByLine options' });
+    await options.waitFor();
+
+    // A video with no captions has no CC button. Settings is the next anchor.
+    await page.keyboard.press('Escape');
+    await options.waitFor({ state: 'hidden' });
+    await page.evaluate(() => (document.querySelector('.ytp-subtitles-button').style.display = 'none'));
+    await page.waitForFunction(
+      () => document.querySelector('.ytp-settings-button')?.previousElementSibling?.id === 'intertitles-toggle'
+    );
+  } finally {
+    await page.close();
+  }
+});
+
+test('the toggle sits before the Netflix audio and subtitles button, and floats low on the video without a bar', async () => {
+  const netflix = fixture('netflix');
+  // The player shell holds the video and, later, its control row.
+  netflix.script =
+    "const shell=document.createElement('div');const held=document.querySelector('video');held.before(shell);shell.append(held);" +
+    netflix.script;
+  netflix.script += `
+    window.addBar = () => { const row = document.createElement('div'); row.id = 'bar';
+      row.style.cssText = 'display:flex;align-items:center;width:720px;height:64px';
+      row.innerHTML = '<div style="flex:1"></div><div class="slot"><button data-uia="control-audio-subtitle" style="width:64px;height:64px">Audio</button></div><div class="slot"><button data-uia="control-fullscreen-enter" style="width:64px;height:64px">FS</button></div>';
+      shell.append(row); };
+  `;
+  const page = await load('netflix', netflix, { settings: false });
+  try {
+    // No control bar: the button floats over the lower right of the video.
+    const toggle = page.locator('#intertitles-toggle');
+    await page.locator('#intertitles-controls .float > #intertitles-toggle').waitFor();
+    const video = await page.locator('video[src]').boundingBox();
+    const floating = await toggle.boundingBox();
+    assert.ok(floating.y > video.y + video.height / 2);
+    assert.ok(floating.y + floating.height < video.y + video.height - 60);
+    assert.ok(floating.x + floating.width <= video.x + video.width - 11);
+    assert.ok(floating.x > video.x + video.width / 2);
+
+    await page.evaluate(() => window.addBar());
+    // The button joins the row that holds the site's own buttons, one slot before audio and subtitles.
+    await page.waitForFunction(() => {
+      const slot = document.querySelector('[data-uia="control-audio-subtitle"]').parentElement;
+      return slot.previousElementSibling?.id === 'intertitles-toggle';
+    });
+    assert.equal(await toggle.getAttribute('data-native'), 'true');
+    const docked = await toggle.boundingBox();
+    assert.equal(Math.round(docked.height), 56);
+    await page.getByRole('button', { name: 'LingoByLine', exact: true }).click();
+    assert.equal((await stored(['enabled.netflix']))['enabled.netflix'], true);
+
+    // A small player drops the name and keeps both halves of the button.
+    const name = () => toggle.evaluate((el) => getComputedStyle(el.shadowRoot.querySelector('.name')).display);
+    assert.notEqual(await name(), 'none');
+    await page.locator('video[src]').evaluate((v) => {
+      v.style.width = '320px';
+      v.style.height = '180px';
+    });
+    await page.waitForFunction(() => document.querySelector('#intertitles-toggle').hasAttribute('data-brief'));
+    assert.equal(await name(), 'none');
+    assert.equal(await page.getByRole('button', { name: 'LingoByLine options' }).isVisible(), true);
+  } finally {
+    await page.close();
+  }
+});
+
+test('the first-run card sets both languages and turns every site on, and can be dismissed', async () => {
+  const page = await load('prime', undefined, { prefs: { 'onboarding.done': false }, settings: false });
+  try {
+    const card = page.getByRole('dialog', { name: 'Set up LingoByLine' });
+    await card.waitFor();
+    const start = card.getByRole('button', { name: 'Turn on LingoByLine' });
+    assert.equal(await start.isDisabled(), true);
+    await card.getByLabel('Learning language').selectOption('fr');
+    await card.getByLabel('Native language').selectOption('fr');
+    assert.equal(await start.isDisabled(), true);
+    await card.getByLabel('Native language').selectOption('en');
+    await start.click();
+    await lines(page, ['fr line 1', 'en line 1']);
+    assert.equal(await card.isVisible(), false);
+    assert.deepEqual(await stored([...prefKeys.filter((k) => k.startsWith('enabled.')), 'lang.first', 'lang.second', 'onboarding.done']), {
+      'enabled.netflix': true,
+      'enabled.prime': true,
+      'enabled.hbo': true,
+      'enabled.disney': true,
+      'enabled.youtube': true,
+      'lang.first': 'fr',
+      'lang.second': 'en',
+      'onboarding.done': true
+    });
+
+    await setPrefs({ 'onboarding.done': false });
+    await page.reload();
+    await card.waitFor();
+    await card.getByRole('button', { name: 'Not now' }).click();
+    await page.waitForFunction(() => !document.querySelector('#intertitles-controls').shadowRoot.querySelector('.welcome:not([hidden])'));
+    assert.deepEqual(await stored(['enabled.prime', 'lang.first', 'onboarding.done']), { 'onboarding.done': true });
+  } finally {
+    await page.close();
+  }
+});
+
+test('the first-run card adds the languages of a title whose tracks arrive after it', async () => {
+  const prime = fixture('prime');
+  prime.files['/yue.vtt'] = vtt('yue');
+  prime.files['/GetVodPlaybackResources'] = JSON.stringify({
+    timedTextUrls: {
+      result: {
+        subtitleUrls: ['en', 'yue'].map((lang) => ({
+          languageCode: lang,
+          displayName: lang,
+          url: new URL('/' + lang + '.vtt', serviceURL.prime).href
+        }))
+      }
+    }
+  });
+  prime.script = 'window.loadTracks = () => ' + prime.script;
+  const page = await load('prime', prime, { prefs: { 'onboarding.done': false }, settings: false });
+  try {
+    const card = page.getByRole('dialog', { name: 'Set up LingoByLine' });
+    await card.waitFor();
+    const learning = card.getByLabel('Learning language');
+    assert.equal(await learning.locator('option[value="yue"]').count(), 0);
+    await card.getByLabel('Native language').selectOption('fr');
+    await page.evaluate(() => loadTracks());
+    await learning.locator('option[value="yue"]').waitFor({ state: 'attached' });
+    // What was already chosen on the card stays.
+    assert.equal(await card.getByLabel('Native language').inputValue(), 'fr');
+    await learning.selectOption('yue');
+    await card.getByRole('button', { name: 'Turn on LingoByLine' }).click();
+    await lines(page, ['yue line 1', '']);
   } finally {
     await page.close();
   }
@@ -1290,7 +1929,10 @@ test('the popup switches services and edits default languages', async () => {
   const page = await load('prime', undefined, { prefs: { 'lang.first': 'es', 'lang.second': 'fr' }, settings: false });
   const popup = await context.newPage();
   try {
+    // Opened as a page, the popup has no streaming tab: every site is listed.
     await popup.goto('chrome-extension://' + id + '/popup.html');
+    await popup.getByText('Open a supported site').waitFor();
+    assert.equal(await popup.getByRole('switch').count(), 5);
     await popup.getByRole('switch', { name: 'Prime Video' }).check();
     await lines(page, ['es line 1', 'fr line 1']);
     await popup.getByRole('button', { name: 'Swap lines' }).click();
@@ -1298,15 +1940,36 @@ test('the popup switches services and edits default languages', async () => {
     assert.equal(await popup.getByLabel('Learning language · line 1').inputValue(), 'fr');
     await popup.getByRole('switch', { name: 'Prime Video' }).uncheck();
     await lines(page, ['', '']);
+
+    // On a streaming tab the site gets the main switch, and the popup stays open.
+    // Clicking the toolbar icon grants the popup the tab's address. A page opened by the test has to be told.
+    await popup.addInitScript((url) => {
+      chrome.tabs.query = async () => [{ id: 0, url }];
+    }, page.url());
+    await popup.reload();
+    await popup.getByText('Off · Prime Video').waitFor();
+    assert.equal(await popup.getByRole('switch').count(), 5);
+    assert.equal(await popup.getByRole('heading', { name: 'Other sites' }).count(), 1);
+    const here = popup.getByRole('switch', { name: 'LingoByLine on Prime Video' });
+    await here.check();
+    await lines(page, ['fr line 1', 'es line 1']);
+    await popup.getByText('On · Prime Video').waitFor();
+    assert.equal((await stored(['enabled.prime']))['enabled.prime'], true);
+
+    // Line 2 can be none: one line by default, with nothing to swap.
+    await popup.getByLabel('Native language · line 2').selectOption({ label: 'None' });
+    await lines(page, ['fr line 1', '']);
+    assert.equal((await stored(['lang.second']))['lang.second'], '');
+    assert.equal(await popup.getByRole('button', { name: 'Swap lines' }).isDisabled(), true);
   } finally {
     await popup.close();
     await page.close();
   }
 });
 
-const time = (page) => page.locator('video[src]').evaluate((v) => v.currentTime);
+const time =(page) => page.locator('video[src]').evaluate((v) => v.currentTime);
 
-test('shortcuts move between lines, cycle visibility and switch off, but not while typing', async () => {
+test('shortcuts move between lines, cycle visibility and switch off and back on, but not while typing', async () => {
   const page = await load('prime', undefined, {
     prefs: { 'enabled.prime': true, 'lang.first': 'fr', 'lang.second': 'en' },
     settings: false
@@ -1338,17 +2001,75 @@ test('shortcuts move between lines, cycle visibility and switch off, but not whi
 
     await page.keyboard.press('s');
     await lines(page, ['', '']);
-    // While off, keys belong to the player: S does not switch LingoByLine back on.
+    await page.getByText('LingoByLine off · press S to turn it back on').waitFor();
+    // While off, the other keys belong to the player.
     await page.keyboard.press('d');
     assert.ok((await time(page)) < 0.1);
+    // S undoes a switch-off made on this page.
+    await page.keyboard.press('s');
+    await lines(page, ['fr line 1', 'en line 1']);
+    await page.getByText('LingoByLine on', { exact: true }).waitFor();
+    assert.equal((await stored(['enabled.prime']))['enabled.prime'], true);
+
+    // Once the message is gone, S is the player's key again.
+    await page.keyboard.press('s');
+    await lines(page, ['', '']);
+    await page.getByRole('button', { name: 'Dismiss' }).click();
+    await page.mouse.click(900, 600);
     await page.keyboard.press('s');
     await page.waitForTimeout(300);
     assert.equal((await stored(['enabled.prime']))['enabled.prime'], false);
-    await page.getByRole('button', { name: 'LingoByLine subtitles' }).click();
+
+    // A site that was already off when the page loaded keeps S for its own player (Netflix skips intros with it).
+    await setPrefs({ 'enabled.prime': false }, false);
+    await lines(page, ['', '']);
+    await page.reload();
+    await page.getByRole('button', { name: 'LingoByLine', exact: true }).waitFor();
+    await page.mouse.click(900, 600);
+    await page.keyboard.press('s');
+    await page.waitForTimeout(300);
+    assert.equal((await stored(['enabled.prime']))['enabled.prime'], false);
+    await page.getByRole('button', { name: 'LingoByLine', exact: true }).click();
     await lines(page, ['fr line 1', 'en line 1']);
     // Shift+key stays with the player (YouTube's Shift+P).
     await page.keyboard.press('Shift+P');
     assert.equal((await stored(['autoPause'])).autoPause, undefined);
+  } finally {
+    await page.close();
+  }
+});
+
+test('the shortcut switch passes keys to the player and keeps bindings after reload', async () => {
+  const page = await load('prime', undefined, {
+    prefs: { 'enabled.prime': true, 'lang.first': 'fr', 'lang.second': 'en', 'shortcut.next': 'KeyN' },
+    settings: false
+  });
+  const enabled = page.getByRole('switch', { name: /^Keyboard shortcuts/ });
+  try {
+    await lines(page, ['fr line 1', 'en line 1']);
+    await open(page, 'Shortcuts');
+    assert.equal(await enabled.isChecked(), true);
+    await enabled.uncheck();
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    await page.locator('video[src]').evaluate((video) => {
+      video.tabIndex = 0;
+      video.focus();
+      window.playerShortcut = '';
+      video.addEventListener('keydown', (event) => { window.playerShortcut = event.code; });
+    });
+    await page.keyboard.press('n');
+    assert.equal(await page.evaluate(() => window.playerShortcut), 'KeyN');
+    assert.ok((await time(page)) < 0.1);
+
+    await page.reload();
+    await lines(page, ['fr line 1', 'en line 1']);
+    await open(page, 'Shortcuts');
+    assert.equal(await enabled.isChecked(), false);
+    await page.getByRole('button', { name: 'Next line: N' }).waitFor();
+    await enabled.check();
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    await page.keyboard.press('n');
+    await lines(page, ['fr line 2', 'en line 2']);
   } finally {
     await page.close();
   }
@@ -1493,17 +2214,17 @@ test('the transcript lists both lines, follows the playhead, seeks on click and 
   }
 });
 
-test('Show subtitles keeps the manual pick when the service is on without default languages', async () => {
+test('Apply keeps the manual pick when the service is on without default languages', async () => {
   const page = await load('prime', undefined, { prefs: { 'enabled.prime': true } });
   try {
-    await page.getByLabel('First line', { exact: true }).selectOption({ label: 'Español' });
-    await page.getByLabel('Second line', { exact: true }).selectOption({ label: 'English' });
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('combobox', { name: 'Line 1', exact: true }).selectOption({ label: 'Español' });
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'English' });
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     await lines(page, ['es line 1', 'en line 1']);
     await page.waitForTimeout(1500);
     await lines(page, ['es line 1', 'en line 1']);
-    assert.equal(await dialogVisible(page), false);
-    assert.equal((await stored(['lang.first']))['lang.first'], 'es');
+    assert.equal(await dialogVisible(page), true);
+    assert.equal((await stored(['lang.first']))['lang.first'], undefined);
   } finally {
     await page.close();
   }
@@ -1518,12 +2239,12 @@ test('the toggle appears only in the player, and subtitles restart when the play
   );
   try {
     await page.waitForTimeout(1200);
-    assert.equal(await page.getByRole('button', { name: 'LingoByLine menu' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'LingoByLine options' }).count(), 0);
     await page.keyboard.press('d');
     await page.evaluate(() => history.pushState({}, '', '/watch/101'));
     await page.evaluate(() => document.dispatchEvent(new Event('intertitles:scan')));
     await lines(page, ['fr line 1', 'en line 1']);
-    await page.getByRole('button', { name: 'LingoByLine menu' }).waitFor();
+    await page.getByRole('button', { name: 'LingoByLine options' }).waitFor();
 
     await page.evaluate(() => {
       const old = document.querySelector('video');
@@ -1557,26 +2278,231 @@ test('line navigation waits out YouTube ads', async () => {
   }
 });
 
-test('the quick menu stays usable when the control bar hides', async () => {
+const youtubeBar = `
+  const c = document.createElement('div'); c.className = 'ytp-right-controls';
+  c.innerHTML = '<button class="ytp-subtitles-button" style="width:48px;height:40px">CC</button>';
+  document.getElementById('movie_player').append(c);
+`;
+async function withBar(options) {
   const yt = fixture('youtube');
-  yt.script += `
-    const c = document.createElement('div'); c.className = 'ytp-right-controls';
-    c.innerHTML = '<button class="ytp-subtitles-button" style="width:48px;height:40px">CC</button>';
-    document.getElementById('movie_player').append(c);
-  `;
-  const page = await load('youtube', yt, { settings: false });
+  yt.script += youtubeBar;
+  const page = await load('youtube', yt, { settings: false, ...options });
+  await page.waitForFunction(
+    () => document.querySelector('.ytp-subtitles-button')?.previousElementSibling?.id === 'intertitles-toggle'
+  );
+  return page;
+}
+
+test('the options popover turns the site on, applies track picks at once and leads to settings', async () => {
+  const page = await withBar({ prefs: { 'lang.first': 'fr', 'lang.second': 'en' } });
   try {
-    await page.waitForFunction(
-      () => document.querySelector('.ytp-subtitles-button')?.previousElementSibling?.id === 'intertitles-toggle'
+    const button = page.getByRole('button', { name: 'LingoByLine options' }),
+      options = page.getByRole('dialog', { name: 'LingoByLine options' }),
+      settings = page.getByRole('dialog', { name: 'LingoByLine settings' }),
+      first = options.getByRole('combobox', { name: 'Line 1' }),
+      second = options.getByRole('combobox', { name: 'Line 2' });
+    await button.click();
+    await options.waitFor();
+    assert.equal(await settings.isVisible(), false);
+    assert.equal(await button.getAttribute('aria-expanded'), 'true');
+
+    // Off for this site: only turning it on is offered.
+    const turnOn = options.getByRole('button', { name: 'Turn on for YouTube' });
+    assert.equal(await first.isDisabled(), true);
+    assert.equal(await second.isDisabled(), true);
+    assert.equal(await options.getByRole('radio', { name: 'Line 2 blur' }).isDisabled(), true);
+    assert.equal(await options.getByRole('switch', { name: 'Transcript' }).isDisabled(), true);
+    await turnOn.click();
+    await lines(page, ['fr line 1', 'en line 1']);
+    assert.equal(await turnOn.isVisible(), false);
+    assert.equal(await options.isVisible(), true);
+    assert.equal(await first.locator('option:checked').textContent(), 'Français');
+    assert.equal(await second.locator('option:checked').textContent(), 'English');
+
+    // A pick plays at once, with no Apply.
+    await first.selectOption({ label: 'Español' });
+    await lines(page, ['es line 1', 'en line 1']);
+    await second.selectOption({ label: 'None' });
+    await lines(page, ['es line 1', '']);
+    await second.selectOption({ label: 'Français' });
+    await lines(page, ['es line 1', 'fr line 1']);
+    assert.equal(await options.isVisible(), true);
+
+    await options.getByRole('radio', { name: 'Line 2 blur' }).check();
+    await options.getByRole('switch', { name: 'Pause after each line' }).check();
+    assert.equal(await page.locator('#intertitles-controls').getAttribute('data-second'), 'blur');
+    assert.deepEqual(await stored(['visibility.second', 'autoPause', 'enabled.youtube']), {
+      'visibility.second': 'blur',
+      autoPause: true,
+      'enabled.youtube': true
+    });
+
+    // Escape and a click elsewhere close it.
+    await page.keyboard.press('Escape');
+    await options.waitFor({ state: 'hidden' });
+    assert.equal(await button.getAttribute('aria-expanded'), 'false');
+    assert.equal(
+      await page.locator('#intertitles-toggle').evaluate((el) => el.shadowRoot.activeElement?.className),
+      'more'
     );
-    await page.getByRole('button', { name: 'LingoByLine menu' }).click();
-    const menu = page.getByRole('dialog', { name: 'LingoByLine quick menu' });
-    await menu.waitFor();
+    await button.click();
+    await options.waitFor();
+    await page.mouse.click(20, 20);
+    await options.waitFor({ state: 'hidden' });
+
+    // It stays while the player hides its controls.
+    await button.click();
+    await options.waitFor();
     await page.evaluate(() => document.querySelector('.ytp-right-controls').remove());
     await page.waitForTimeout(1300);
-    assert.equal(await menu.isVisible(), true);
-    await page.getByRole('radio', { name: 'Line 2 hide' }).check();
-    assert.equal((await stored(['visibility.second']))['visibility.second'], 'hide');
+    assert.equal(await options.isVisible(), true);
+
+    // Settings show the same choices.
+    await options.getByRole('button', { name: 'All settings' }).click();
+    await settings.waitFor();
+    assert.equal(await options.isVisible(), false);
+    await page.getByRole('tab', { name: 'General', selected: true }).waitFor();
+    assert.equal(await settings.getByRole('radio', { name: 'Line 2 blur' }).isChecked(), true);
+    assert.equal(await settings.getByRole('switch', { name: 'Pause after each line' }).isChecked(), true);
+    await settings.getByRole('radio', { name: 'Line 2 show' }).check();
+    await page.getByRole('tab', { name: 'This video' }).click();
+    assert.equal(
+      await settings.getByRole('combobox', { name: 'Line 1', exact: true }).locator('option:checked').textContent(),
+      'Español'
+    );
+    assert.equal(
+      await settings.getByRole('combobox', { name: 'Line 2', exact: true }).locator('option:checked').textContent(),
+      'Français'
+    );
+    await page.getByText('Custom for this video').waitFor();
+  } finally {
+    await page.close();
+  }
+});
+
+test('the options popover translates line 1 into the default language in one pick', async () => {
+  const page = await withBar({ prefs: { 'lang.first': 'fr', 'lang.second': 'ja' } });
+  try {
+    const evaluate = await playerWorld(page);
+    await evaluate(`
+      globalThis.Translator = { availability: async () => globalThis.state,
+        create: async (p) => ({ destroy() {}, translate: async (t) => p.targetLanguage + ':' + t }) };
+      globalThis.state = 'available';
+    `);
+    await setPrefs({ 'enabled.youtube': true }, false);
+    await lines(page, ['fr line 1', 'ja:fr line 1']);
+    await page.getByRole('button', { name: 'LingoByLine options' }).click();
+    const options = page.getByRole('dialog', { name: 'LingoByLine options' }),
+      first = options.getByRole('combobox', { name: 'Line 1' }),
+      second = options.getByRole('combobox', { name: 'Line 2' }),
+      entry = second.locator('option[value="quick:translate"]');
+    await options.waitFor();
+    assert.equal(await second.locator('option:checked').textContent(), 'Translate to Japanese');
+    await second.selectOption({ label: 'English' });
+    await lines(page, ['fr line 1', 'en line 1']);
+    await second.selectOption({ label: 'Translate to Japanese' });
+    await lines(page, ['fr line 1', 'ja:fr line 1']);
+
+    // A translation that fails to start says how to retry from here, and can be picked again.
+    await second.selectOption({ label: 'English' });
+    await lines(page, ['fr line 1', 'en line 1']);
+    await evaluate(`globalThis.create = Translator.create; Translator.create = async () => { throw new Error('Offline'); }`);
+    await second.selectOption({ label: 'Translate to Japanese' });
+    await options.getByText('then pick it again to retry.', { exact: false }).waitFor();
+    assert.equal(await second.locator('option:checked').textContent(), 'None');
+    assert.equal(await page.getByRole('dialog', { name: 'LingoByLine settings' }).isVisible(), false);
+    await evaluate(`Translator.create = globalThis.create`);
+    await second.selectOption({ label: 'Translate to Japanese' });
+    await lines(page, ['fr line 1', 'ja:fr line 1']);
+
+    // Chrome cannot translate every pair.
+    await second.selectOption({ label: 'English' });
+    await evaluate(`globalThis.state = 'unavailable'`);
+    await first.selectOption({ label: 'Español' });
+    await lines(page, ['es line 1', 'en line 1']);
+    await page.waitForFunction(
+      () => {
+        const root = document.querySelector('#intertitles-controls').shadowRoot;
+        const op = root.querySelector('.quick option[value="quick:translate"]');
+        return op?.disabled && op.textContent === 'Translate to Japanese · unavailable';
+      }
+    );
+    assert.equal(await entry.count(), 1);
+  } finally {
+    await page.close();
+  }
+});
+
+test('settings that open on a load error show the translation picked in the popover, ready to retry', async () => {
+  const page = await withBar({ prefs: { 'lang.first': 'fr', 'lang.second': 'ja' } });
+  try {
+    const evaluate = await playerWorld(page);
+    await evaluate(`
+      globalThis.Translator = { availability: async () => 'available',
+        create: async (p) => ({ destroy() {}, translate: async (t) => p.targetLanguage + ':' + t }) };
+    `);
+    await setPrefs({ 'enabled.youtube': true }, false);
+    await lines(page, ['fr line 1', 'ja:fr line 1']);
+    // A pick in the popover, with settings never opened.
+    await page.getByRole('button', { name: 'LingoByLine options' }).click();
+    const options = page.getByRole('dialog', { name: 'LingoByLine options' });
+    await options.getByRole('combobox', { name: 'Line 1' }).selectOption({ label: 'Español' });
+    await lines(page, ['es line 1', 'ja:es line 1']);
+    await page.keyboard.press('Escape');
+    await options.waitFor({ state: 'hidden' });
+
+    // The player replaces its video, and this time the subtitle file does not load.
+    await page.route('**/api/timedtext*', (r) => r.abort());
+    await page.evaluate(() => {
+      const old = document.querySelector('video');
+      const next = old.cloneNode();
+      old.replaceWith(next);
+    });
+    const settings = page.getByRole('dialog', { name: 'LingoByLine settings' });
+    await settings.waitFor();
+    await page.getByRole('tab', { name: 'This video', selected: true }).waitFor();
+    assert.equal(await settings.getByRole('combobox', { name: 'Line 2', exact: true }).inputValue(), ':translate');
+    const target = settings.getByLabel('Translate into');
+    await page.waitForFunction(
+      () => document.querySelector('#intertitles-controls').shadowRoot.querySelector('#input-translate-into').value === 'ja'
+    );
+    assert.ok((await target.locator('option').count()) > 30);
+    assert.equal(await settings.getByRole('button', { name: 'Apply to this video' }).isEnabled(), true);
+  } finally {
+    await page.close();
+  }
+});
+
+test('the button says why nothing shows after an automatic start fails', async () => {
+  const prime = fixture('prime');
+  delete prime.files['/fr.vtt'];
+  const page = await load('prime', prime, {
+    prefs: { 'enabled.prime': true, 'lang.first': 'fr', 'lang.second': 'en' },
+    settings: false
+  });
+  try {
+    await page.getByRole('button', { name: 'Open settings' }).waitFor();
+    const message = await page.locator('#intertitles-controls .toast p').textContent();
+    assert.ok(message);
+    assert.equal(
+      await page.getByRole('button', { name: 'LingoByLine', exact: true }).getAttribute('title'),
+      'LingoByLine is on. ' + message
+    );
+    assert.equal(await dialogVisible(page), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a small player opens settings from the control button', async () => {
+  const page = await withBar();
+  try {
+    await page.locator('video').evaluate((v) => (v.style.width = '300px'));
+    await page.getByRole('button', { name: 'LingoByLine options' }).click();
+    await page.getByRole('tab', { name: 'This video', selected: true }).waitFor();
+    assert.equal(await page.getByRole('dialog', { name: 'LingoByLine options' }).isVisible(), false);
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    assert.equal(await page.getByRole('button', { name: 'LingoByLine options' }).getAttribute('aria-expanded'), 'false');
   } finally {
     await page.close();
   }
@@ -1603,10 +2529,10 @@ test('Amazon gets the toggle and automatic subtitles once its Prime player holds
   try {
     // A product or trailer video outside the Prime player gets nothing.
     await page.waitForTimeout(1200);
-    assert.equal(await page.getByRole('button', { name: 'LingoByLine menu' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'LingoByLine options' }).count(), 0);
     await page.evaluate(() => (document.getElementById('shell').className = 'webPlayerSDKContainer'));
     await lines(page, ['fr line 1', 'en line 1']);
-    await page.getByRole('button', { name: 'LingoByLine menu' }).waitFor();
+    await page.getByRole('button', { name: 'LingoByLine options' }).waitFor();
   } finally {
     await page.close();
   }
@@ -1638,16 +2564,16 @@ test('moving to the next line does not auto-pause for the line just left', async
 });
 
 test('a failed manual start keeps its error instead of starting the default languages', async () => {
-  const page = await load('prime');
+  const page = await load('prime', undefined, { prefs: { 'lang.first': 'fr', 'lang.second': 'en' } });
   try {
+    await lines(page, ['fr line 1', 'en line 1']);
     const evaluate = await playerWorld(page);
     await evaluate(`globalThis.Translator = {
       availability: async () => 'available',
       create: async () => { throw new Error('Download failed'); }
     }`);
-    await page.getByText('Advanced translation', { exact: true }).click();
-    await page.getByRole('checkbox').check();
-    await page.getByRole('button', { name: 'Show subtitles' }).click();
+    await page.getByRole('combobox', { name: 'Line 2', exact: true }).selectOption({ label: 'Translate with Chrome…' });
+    await page.getByRole('button', { name: 'Apply to this video' }).click();
     const fallback = page.getByRole('button', { name: 'Use provider tracks' });
     await fallback.waitFor();
     assert.equal((await stored(['enabled.prime']))['enabled.prime'], true);
@@ -1660,7 +2586,7 @@ test('a failed manual start keeps its error instead of starting the default lang
   }
 });
 
-test('the Disney+ control search never mistakes the LingoByLine overlay for the player bar', async () => {
+test('the floating toggle stays with the Disney+ modal player while settings open and close', async () => {
   const { files, script } = fixture('disney');
   const page = await load(
     'disney',
@@ -1677,8 +2603,8 @@ test('the Disney+ control search never mistakes the LingoByLine overlay for the 
       page.evaluate(() =>
         Boolean(document.querySelector('#intertitles-controls').shadowRoot.querySelector('.float > #intertitles-toggle'))
       );
-    await page.getByRole('button', { name: 'LingoByLine menu' }).waitFor();
-    // The overlay sits inside the modal player, within reach of the control search.
+    await page.getByRole('button', { name: 'LingoByLine options' }).waitFor();
+    // The floating control follows the video into the player modal.
     await page.waitForFunction(
       () => document.querySelector('#intertitles-controls').parentElement.getAttribute('role') === 'dialog'
     );
@@ -1718,6 +2644,348 @@ test('the transcript fills line 2 for rows far down a list of uneven rows', asyn
           .querySelector('#intertitles-controls')
           .shadowRoot.querySelector('.transcript [aria-current="true"] .t2')?.textContent === 'en 188'
     );
+  } finally {
+    await page.close();
+  }
+});
+
+// Word cards. Only Chrome's language model is substituted: it answers with one fixed card.
+const wordModel = `
+  globalThis.modelLog = [];
+  globalThis.modelState = 'available';
+  globalThis.LanguageModel = {
+    availability: async () => globalThis.modelState,
+    create: async (options) => {
+      modelLog.push({ create: options.expectedOutputs[0].languages.join(), system: options.initialPrompts[0].content });
+      options.monitor?.({ addEventListener: (_name, fn) => (globalThis.modelProgress = fn) });
+      if (globalThis.modelState !== 'available') await new Promise((done) => (globalThis.modelDownloaded = done));
+      globalThis.modelState = 'available';
+      const session = {
+        destroy() {},
+        clone: async () => session,
+        prompt: async (text, { signal, responseConstraint }) => {
+          modelLog.push({ prompt: text });
+          await new Promise((done) => setTimeout(done, 150));
+          signal.throwIfAborted();
+          if ('words' in responseConstraint.properties) return JSON.stringify({ words: globalThis.modelSplit(text) });
+          return JSON.stringify('headword' in responseConstraint.properties
+            ? { headword: globalThis.modelHeadword ?? 'ligne', inLine: globalThis.modelInLine ?? '', reading: 'liɲ',
+                partOfSpeech: 'noun', form: 'singular', meaning: 'a line of text' }
+            : { senses: ['a queue'], usage: 'an everyday word', examples: [
+                { text: 'Une ligne.', translation: 'A line.' }, { text: 'La ligne deux.', translation: 'Line two.' }] });
+        }
+      };
+      return session;
+    }
+  };
+`;
+const words = (page) => page.locator('#intertitles-controls .line:first-child .w');
+const wordCard = (page) => page.getByRole('dialog', { name: 'Word card' });
+async function wordsPage(prefs = {}, custom) {
+  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
+  await worker.evaluate(async () => {
+    const all = await chrome.storage.local.get(null);
+    await chrome.storage.local.remove(Object.keys(all).filter((key) => key.startsWith('word:')));
+  });
+  const page = await load('prime', custom, {
+    prefs: { 'enabled.prime': true, 'lang.first': 'fr', 'lang.second': 'en', ...prefs },
+    settings: false
+  });
+  const evaluate = await playerWorld(page);
+  await evaluate(wordModel);
+  return { page, evaluate };
+}
+const paused = (page) => page.locator('video').evaluate((v) => v.paused);
+
+test('a paused word opens a card on hover, a click pins it and playback closes it', async () => {
+  const { page, evaluate } = await wordsPage();
+  try {
+    await lines(page, ['fr line 1', 'en line 1']);
+    // Line 1 is split into words and still reads the same.
+    assert.deepEqual(await words(page).allTextContents(), ['fr', 'line', '1']);
+    await page.evaluate(() => {
+      window.pageClicks = 0;
+      document.addEventListener('click', () => window.pageClicks++);
+    });
+    const card = wordCard(page);
+    await words(page).nth(1).hover();
+    await card.getByText('a line of text').waitFor();
+    await card.getByText('La ligne deux.').waitFor();
+    assert.equal(await card.getByRole('heading', { name: 'ligne', exact: true }).isVisible(), true);
+    for (const text of ['liɲ', 'noun', 'singular', 'a queue', 'an everyday word', 'Line two.'])
+      assert.equal(await card.getByText(text, { exact: true }).isVisible(), true, text);
+    // The model sees the line with the hovered word marked, and line 2 as a hint.
+    const prompts = JSON.parse(await evaluate('JSON.stringify(modelLog)'));
+    assert.equal(prompts[0].create, 'en,fr');
+    assert.match(prompts[1].prompt, /Subtitle line: fr ⟦line⟧ 1\nA translation of the line: en line 1\n/);
+
+    // Leaving the word closes a card that is not pinned.
+    await page.mouse.move(5, 5);
+    await card.waitFor({ state: 'hidden' });
+    // The second visit comes from the cache, with no new request.
+    await words(page).nth(1).click();
+    await card.getByText('La ligne deux.').waitFor();
+    assert.equal(JSON.parse(await evaluate('JSON.stringify(modelLog)')).length, prompts.length);
+    assert.equal(await page.evaluate(() => window.pageClicks), 0);
+    assert.equal(await paused(page), true);
+    await page.mouse.move(5, 5);
+    await page.waitForTimeout(500);
+    assert.equal(await card.isVisible(), true);
+    await page.keyboard.press('Escape');
+    await card.waitFor({ state: 'hidden' });
+
+    // Playing closes the card, and words do nothing while the video plays.
+    await words(page).nth(1).click();
+    await card.waitFor();
+    await page.locator('video').evaluate((v) => v.play());
+    await card.waitFor({ state: 'hidden' });
+    const box = await words(page).nth(1).boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(600);
+    assert.equal(await card.isVisible(), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('word cards need a supported line 1 language and can be switched off', async () => {
+  const custom = fixture('prime');
+  custom.files['/GetVodPlaybackResources'] = JSON.stringify({
+    timedTextUrls: {
+      result: {
+        subtitleUrls: [
+          { languageCode: 'it', displayName: 'Italiano', url: new URL('/fr.vtt', serviceURL.prime).href },
+          { languageCode: 'en', displayName: 'English', url: new URL('/en.vtt', serviceURL.prime).href }
+        ]
+      }
+    }
+  });
+  const italian = await wordsPage({ 'lang.first': 'it' }, custom);
+  try {
+    await lines(italian.page, ['fr line 1', 'en line 1']);
+    assert.equal(await words(italian.page).count(), 0);
+    await open(italian.page, 'General');
+    await italian.page.getByText('Not available for Italian. Works when line 1 is', { exact: false }).waitFor();
+  } finally {
+    await italian.page.close();
+  }
+  const { page } = await wordsPage();
+  try {
+    await lines(page, ['fr line 1', 'en line 1']);
+    assert.equal(await words(page).count(), 3);
+    await open(page, 'General');
+    await page.getByRole('switch', { name: /^Word cards/ }).uncheck();
+    await page.waitForFunction(
+      () => !document.querySelector('#intertitles-controls').shadowRoot.querySelector('.line .w')
+    );
+    await lines(page, ['fr line 1', 'en line 1']);
+    assert.equal((await stored(['words.enabled']))['words.enabled'], false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a card in another language is written in English and translated on this device', async () => {
+  const { page, evaluate } = await wordsPage({ 'words.language': 'zh-Hant' });
+  try {
+    await evaluate(`globalThis.Translator = {
+      availability: async () => 'available',
+      create: async (p) => ({ destroy() {}, translate: async (text) => p.sourceLanguage + '>' + p.targetLanguage + ' ' + text })
+    }`);
+    await lines(page, ['fr line 1', 'en line 1']);
+    await words(page).nth(1).hover();
+    const card = wordCard(page);
+    await card.getByText('en>zh-Hant a line of text', { exact: true }).waitFor();
+    await card.getByText('en>zh-Hant Line two.', { exact: true }).waitFor();
+    // Headword, reading and example sentences stay in the learning language.
+    for (const text of ['ligne', 'liɲ', 'La ligne deux.'])
+      assert.equal(await card.getByText(text, { exact: true }).isVisible(), true, text);
+    assert.equal(JSON.parse(await evaluate('JSON.stringify(modelLog)'))[0].create, 'en,fr');
+  } finally {
+    await page.close();
+  }
+});
+
+test('the model download waits for a click on the card and shows its progress', async () => {
+  const { page, evaluate } = await wordsPage();
+  try {
+    await evaluate("globalThis.modelState = 'downloadable'");
+    await lines(page, ['fr line 1', 'en line 1']);
+    await words(page).nth(1).hover();
+    const card = wordCard(page);
+    await card.getByRole('button', { name: 'Download' }).waitFor();
+    assert.equal(await evaluate('modelLog.length'), 0);
+    await card.getByRole('button', { name: 'Download' }).click();
+    await evaluate('modelProgress({ loaded: 0.5 })');
+    await card.getByText('Downloading Chrome’s AI model · 50%').waitFor();
+    // The card stays open during the download, also when the pointer leaves.
+    await page.mouse.move(5, 5);
+    await page.waitForTimeout(400);
+    await evaluate('modelDownloaded()');
+    await card.getByText('La ligne deux.').waitFor();
+  } finally {
+    await page.close();
+  }
+});
+
+test('a starred word is saved, underlined, listed in My words, exported and linked to its scene', async () => {
+  const { page } = await wordsPage();
+  const list = await context.newPage();
+  try {
+    await lines(page, ['fr line 1', 'en line 1']);
+    await words(page).nth(1).click();
+    const card = wordCard(page);
+    await card.getByText('a line of text').waitFor();
+    // Starred before the examples arrive. They are added to the saved word.
+    await card.getByRole('button', { name: 'Save to My words' }).click();
+    await card.getByRole('button', { name: 'Remove from My words' }).waitFor();
+    await card.getByText('La ligne deux.').waitFor();
+    await page.locator('#intertitles-controls .line:first-child .w.saved').waitFor();
+    assert.equal(await card.isVisible(), true);
+    let saved;
+    for (let i = 0; i < 20 && !saved?.examples?.length; i++) {
+      await page.waitForTimeout(50);
+      saved = (await stored(['word:fr:ligne']))['word:fr:ligne'];
+    }
+    assert.equal(saved.sentence, 'fr line 1');
+    assert.equal(saved.translation, 'en line 1');
+    assert.equal(saved.examples.length, 2);
+    assert.deepEqual(saved.source, { service: 'prime', title: '', url: serviceURL.prime, time: 0 });
+    // The saved word is underlined again in a later line.
+    await seek(page, 12);
+    await lines(page, ['fr line 2', 'en line 2']);
+    assert.deepEqual(await page.locator('#intertitles-controls .line:first-child .w.saved').allTextContents(), ['line']);
+
+    list.setDefaultTimeout(6000);
+    await list.goto('chrome-extension://' + id + '/words.html');
+    await list.getByRole('heading', { name: 'ligne', exact: true }).waitFor();
+    assert.equal(await list.getByText('1 word', { exact: true }).isVisible(), true);
+    assert.equal(await list.getByText('fr line 1', { exact: true }).isVisible(), true);
+    assert.equal(
+      await list.getByRole('link', { name: 'Open scene' }).getAttribute('href'),
+      serviceURL.prime + '#lingobyline-t=0'
+    );
+    const note = list.getByLabel('Your note');
+    await note.fill('ma note');
+    await note.blur();
+    await assert.doesNotReject(async () => {
+      for (let i = 0; i < 40; i++) {
+        if ((await stored(['word:fr:ligne']))['word:fr:ligne'].note === 'ma note') return;
+        await list.waitForTimeout(50);
+      }
+      throw Error('The note was not saved.');
+    });
+    const file = async (button) => {
+      const [download] = await Promise.all([list.waitForEvent('download'), list.getByRole('button', { name: button }).click()]);
+      return readFile(await download.path(), 'utf8');
+    };
+    const tsv = await file('Export for Anki (TSV)');
+    assert.ok(tsv.startsWith('#separator:tab\n#html:false\n#columns:Word\tReading\t'));
+    assert.ok(tsv.includes('\nligne\tliɲ\tnoun\ta line of text\tsingular\ta queue\tan everyday word\tUne ligne. — A line. | La ligne deux. — Line two.\tfr line 1\ten line 1\tma note\t'));
+    const csv = await file('Export CSV');
+    assert.ok(csv.startsWith('﻿"Word","Reading",'));
+    assert.ok(csv.includes('\r\n"ligne","liɲ","noun","a line of text",'));
+
+    await list.getByRole('button', { name: 'Delete ligne' }).click();
+    await list.getByText('No saved words yet.', { exact: false }).waitFor();
+    assert.equal((await stored(['word:fr:ligne']))['word:fr:ligne'], undefined);
+    await page.waitForFunction(
+      () => !document.querySelector('#intertitles-controls').shadowRoot.querySelector('.line .w.saved')
+    );
+
+    // The scene link carries the time of the line, and the player seeks to it.
+    await page.goto('about:blank');
+    await page.goto(serviceURL.prime + '#lingobyline-t=12');
+    await lines(page, ['fr line 2', 'en line 2']);
+  } finally {
+    await page.close();
+    await list.close();
+  }
+});
+
+test('a paused Japanese line is regrouped into words, and its saved words are found in later lines', async () => {
+  const custom = fixture('prime');
+  const cue = (from, text) => '00:00:' + from + '.000 --> 00:00:' + (Number(from) + 8) + '.000\n' + text;
+  custom.files['/ja.vtt'] = 'WEBVTT\n\n' + cue('00', '彼はケーキを全部食べてしまった。') + '\n\n' + cue('10', '毎日パンを食べます。') + '\n';
+  custom.files['/GetVodPlaybackResources'] = JSON.stringify({
+    timedTextUrls: {
+      result: {
+        subtitleUrls: [
+          { languageCode: 'ja', displayName: '日本語', url: new URL('/ja.vtt', serviceURL.prime).href },
+          { languageCode: 'en', displayName: 'English', url: new URL('/en.vtt', serviceURL.prime).href }
+        ]
+      }
+    }
+  });
+  const { page, evaluate } = await wordsPage({ 'lang.first': 'ja' }, custom);
+  try {
+    // The first line gets a good answer. The second gets one that is not the line.
+    await evaluate(`
+      globalThis.modelHeadword = '食べる';
+      globalThis.modelSplit = (line) => line.startsWith('彼')
+        ? ['彼', 'は', 'ケーキ', 'を', '全部', '食べてしまった', '。'] : ['毎日', 'パン', 'を', '飲みます', '。'];
+    `);
+    await lines(page, ['彼はケーキを全部食べてしまった。', 'en line 1']);
+    await page.waitForFunction(
+      () =>
+        [...document.querySelector('#intertitles-controls').shadowRoot.querySelectorAll('.line:first-child .w')]
+          .map((w) => w.textContent)
+          .join('|') === '彼|は|ケーキ|を|全部|食べてしまった'
+    );
+    // The model was shown how to split, then given the line alone.
+    const log = JSON.parse(await evaluate('JSON.stringify(modelLog)'));
+    assert.equal(log[0].create, 'ja');
+    assert.equal(log[1].prompt, '彼はケーキを全部食べてしまった。');
+
+    // The whole word goes to the card, and is saved as it stands in the line.
+    await words(page).nth(5).click();
+    const card = wordCard(page);
+    await card.getByText('La ligne deux.').waitFor();
+    const prompts = JSON.parse(await evaluate('JSON.stringify(modelLog)')).map((entry) => entry.prompt || '');
+    assert.ok(prompts.some((prompt) => prompt.includes('Subtitle line: 彼はケーキを全部⟦食べてしまった⟧。')));
+    await card.getByRole('button', { name: 'Save to My words' }).click();
+    await card.getByRole('button', { name: 'Remove from My words' }).waitFor();
+    assert.equal((await stored(['word:ja:食べる']))['word:ja:食べる'].surface, '食べてしまった');
+
+    // A wrong answer leaves the browser's pieces. The saved verb is still found by its stem.
+    await seek(page, 12);
+    await lines(page, ['毎日パンを食べます。', 'en line 2']);
+    await page.waitForTimeout(500);
+    const pieces = await words(page).allTextContents();
+    assert.ok(pieces.length > 4 && !pieces.includes('飲みます'), pieces.join('|'));
+    const saved = await page.locator('#intertitles-controls .line:first-child .w.saved').allTextContents();
+    assert.ok(saved.join('').startsWith('食べ') && !saved.includes('パン'), saved.join('|'));
+  } finally {
+    await page.close();
+  }
+});
+
+test('a card widens its word to the expression the model names', async () => {
+  const { page, evaluate } = await wordsPage({ 'lang.first': 'en', 'lang.second': 'fr' });
+  try {
+    await evaluate("globalThis.modelInLine = 'line 1'");
+    await lines(page, ['en line 1', 'fr line 1']);
+    assert.deepEqual(await words(page).allTextContents(), ['en', 'line', '1']);
+    await words(page).nth(1).click();
+    const card = wordCard(page);
+    await card.getByText('La ligne deux.').waitFor();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('#intertitles-controls').shadowRoot.querySelector('.line:first-child .w.on')
+          ?.textContent === 'line 1'
+    );
+    assert.deepEqual(await words(page).allTextContents(), ['en', 'line 1']);
+    assert.equal(await card.isVisible(), true);
+    // The wider word opens the same card without asking the model again.
+    const asked = await evaluate('modelLog.length');
+    await page.keyboard.press('Escape');
+    await card.waitFor({ state: 'hidden' });
+    await words(page).nth(1).click();
+    await card.getByText('La ligne deux.').waitFor();
+    assert.equal(await evaluate('modelLog.length'), asked);
+    await card.getByRole('button', { name: 'Save to My words' }).click();
+    await card.getByRole('button', { name: 'Remove from My words' }).waitFor();
+    assert.equal((await stored(['word:en:ligne']))['word:en:ligne'].surface, 'line 1');
   } finally {
     await page.close();
   }

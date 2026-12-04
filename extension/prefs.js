@@ -12,13 +12,17 @@ const IntertitlePrefs = (() => {
     'ar bg bn cs da de el en es fi fr he hi hr hu id it ja kn ko lt mr nl no pl pt ro ru sk sl sv ta te th tr uk vi zh zh-Hant'.split(
       ' '
     );
+  // Chrome's on-device language model reads and writes these. Word cards need one of them on line 1.
+  const modelLanguages = ['en', 'es', 'ja', 'de', 'fr'];
+  // Offered as defaults although Chrome cannot translate them: Taigi.
+  const subtitleLanguages = ['nan'];
   const visibilities = ['show', 'blur', 'hide'];
   // Keyboard shortcuts by KeyboardEvent.code, Language Reactor style. '' turns one off.
   const shortcuts = {
     previous: { label: 'Previous line', default: 'KeyA' },
     next: { label: 'Next line', default: 'KeyD' },
     repeat: { label: 'Repeat line', default: 'KeyR' },
-    toggle: { label: 'Switch LingoByLine on or off', default: 'KeyS' },
+    toggle: { label: 'Turn LingoByLine on or off', default: 'KeyS' },
     first: { label: 'Show, blur or hide line 1', default: 'Digit1' },
     second: { label: 'Show, blur or hide line 2', default: 'Digit2' },
     autoPause: { label: 'Auto-pause after each line', default: 'KeyP' },
@@ -43,6 +47,8 @@ const IntertitlePrefs = (() => {
   function normalize(code) {
     try {
       const locale = new Intl.Locale(String(code).replaceAll('_', '-'));
+      // Undetermined, no linguistic content, multiple and uncoded are not languages to choose or match.
+      if (['und', 'zxx', 'mul', 'mis'].includes(locale.language)) return '';
       if (locale.language === 'zh') return locale.maximize().script === 'Hant' ? 'zh-Hant' : 'zh';
       if (locale.language === 'nb') return 'no';
       return locale.language;
@@ -51,6 +57,8 @@ const IntertitlePrefs = (() => {
     }
   }
   function name(code) {
+    // Intl calls Taigi Min Nan Chinese.
+    if (code === 'nan') return 'Taigi';
     try {
       return (
         new Intl.DisplayNames([navigator.language], { type: 'language' }).of(
@@ -65,12 +73,18 @@ const IntertitlePrefs = (() => {
   const isLanguage = (v) => typeof v === 'string' && (v === '' || normalize(v) === v);
   const schema = {
     'lang.first': { default: () => '', valid: isLanguage },
-    // Line 1 may be unset on first run. Line 2 always names a language.
-    'lang.second': { default: () => normalize(navigator.language) || 'en', valid: (v) => v !== '' && isLanguage(v) },
+    // Line 1 may be unset on first run. Line 2 may be set to none, for a single line.
+    'lang.second': { default: () => normalize(navigator.language) || 'en', valid: isLanguage },
     'visibility.first': { default: () => 'show', valid: (v) => visibilities.includes(v) },
     'visibility.second': { default: () => 'show', valid: (v) => visibilities.includes(v) },
     autoPause: { default: () => false, valid: (v) => typeof v === 'boolean' },
-    'transcript.open': { default: () => false, valid: (v) => typeof v === 'boolean' }
+    'transcript.open': { default: () => false, valid: (v) => typeof v === 'boolean' },
+    'shortcuts.enabled': { default: () => true, valid: (v) => typeof v === 'boolean' },
+    // Word cards for line 1, and the language they explain words in.
+    'words.enabled': { default: () => true, valid: (v) => typeof v === 'boolean' },
+    'words.language': { default: () => 'en', valid: (v) => translatorLanguages.includes(v) },
+    // The first-run card has been answered or dismissed.
+    'onboarding.done': { default: () => false, valid: (v) => typeof v === 'boolean' }
   };
   for (const [action, { default: code }] of Object.entries(shortcuts))
     schema['shortcut.' + action] = { default: () => code, valid: (v) => typeof v === 'string' && keyCode.test(v) };
@@ -144,19 +158,20 @@ const IntertitlePrefs = (() => {
     return () => listeners.delete(fn);
   }
   function swapLanguages() {
-    // With no learning language there is nothing to swap, and line 2 cannot be empty.
-    if (!values['lang.first']) return Promise.resolve();
+    // Swapping with an empty line would leave line 1 without a language.
+    if (!values['lang.first'] || !values['lang.second']) return Promise.resolve();
     return set({ 'lang.first': values['lang.second'], 'lang.second': values['lang.first'] });
   }
-  // Defaults list: translator languages plus anything already chosen or offered by the title.
+  // Defaults list: translator languages, Taigi, and anything already chosen or offered by the title.
   function languageOptions(extra = []) {
-    const codes = new Set(translatorLanguages);
+    const codes = new Set([...translatorLanguages, ...subtitleLanguages]);
     for (const c of [values['lang.first'], values['lang.second'], ...extra]) if (c) codes.add(c);
     return [...codes].sort((a, b) => name(a).localeCompare(name(b)));
   }
   return {
     services,
     translatorLanguages,
+    modelLanguages,
     visibilities,
     shortcuts,
     keyCode,

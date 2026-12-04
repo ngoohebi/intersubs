@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>My words · LingoByLine</title>
+    <link rel="icon" href="icons/32.png" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --on: #c0efaf;
+        --text: #f0f5ee;
+        --muted: #bac8bf;
+        --line: #35443a;
+        --field: #202b24;
+        font: 15px/1.5 system-ui, sans-serif;
+        color: var(--text);
+        background: #111814;
+      }
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      /* Chrome shrinks the body text of extension pages unless a size is given. */
+      body { max-width: 860px; margin: 0 auto; padding: 28px 16px 64px; font-size: 15px; }
+      header.top { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+      header.top img { width: 40px; height: 40px; }
+      h1 { margin: 0; font-size: 24px; line-height: 1.2; letter-spacing: -.03em; }
+      header.top p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+      .tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+      .tools input[type="search"] { flex: 1 1 220px; }
+      input[type="search"], select, textarea {
+        min-height: 36px; padding: 6px 10px; border: 1px solid #4a5a50; border-radius: 8px;
+        background: var(--field); color: #f4f7f3; font: inherit;
+      }
+      button {
+        min-height: 36px; padding: 6px 12px; border: 1px solid #4a5a50; border-radius: 8px;
+        background: #242f28; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
+      }
+      button:hover:enabled { filter: brightness(1.15); }
+      button:disabled { cursor: default; opacity: .5; }
+      button.danger { color: #ffb4a8; }
+      p[role="status"] { min-height: 20px; margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+      #empty { margin: 48px 0; color: var(--muted); text-align: center; }
+      #list { display: grid; gap: 12px; }
+      article { padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: #17211b; }
+      article header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+      h2 { margin: 0; font-size: 22px; line-height: 1.25; overflow-wrap: anywhere; }
+      .reading { color: var(--on); }
+      .kind { color: var(--muted); font-size: 13px; }
+      article header button { margin-left: auto; min-height: 30px; padding: 3px 10px; font-size: 13px; }
+      article p { margin: 8px 0 0; }
+      .form, .note-line { color: #cfdbd2; font-size: 14px; }
+      blockquote { margin: 12px 0 0; padding: 8px 12px; border-left: 3px solid #4a5a50; white-space: pre-line; }
+      blockquote span { display: block; }
+      .translation { color: #b9d9ad; font-size: 14px; }
+      details { margin-top: 10px; }
+      summary { color: var(--muted); font-size: 13px; cursor: pointer; }
+      details :is(ul, ol) { margin: 8px 0 0; padding-left: 20px; }
+      details li span { display: block; }
+      label.note { display: block; margin-top: 12px; color: var(--muted); font-size: 12px; }
+      textarea { display: block; width: 100%; margin-top: 3px; resize: vertical; }
+      article footer { margin-top: 10px; color: var(--muted); font-size: 12px; }
+      a { color: var(--on); }
+      :is(.reading, .kind, .form, .note-line, .translation):empty { display: none; }
+      :focus-visible { outline: 2px solid var(--on); outline-offset: 2px; }
+    </style>
+  </head>
+  <body>
+    <header class="top">
+      <img src="icons/128.png" alt="" />
+      <div><h1>My words</h1><p id="count"></p></div>
+    </header>
+    <div class="tools">
+      <input type="search" id="search" placeholder="Search words, meanings and sentences" aria-label="Search saved words" />
+      <select id="language" aria-label="Language"></select>
+      <button id="tsv">Export for Anki (TSV)</button>
+      <button id="csv">Export CSV</button>
+      <button id="clear" class="danger">Delete all</button>
+    </div>
+    <p role="status"></p>
+    <p id="empty" hidden>
+      No saved words yet. Pause a video, rest the pointer on a word in line 1, then select ☆ on its card.
+    </p>
+    <main id="list"></main>
+    <script src="prefs.js"></script>
+    <script src="wordstore.js"></script>
+    <script src="words.js"></script>
+  </body>
+</html>

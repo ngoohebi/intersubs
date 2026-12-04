@@ -1,7 +1,9 @@
 (() => {
   const F = IntertitleFormats,
     T = IntertitleTracks,
-    P = IntertitlePrefs;
+    P = IntertitlePrefs,
+    W = IntertitleWordStore,
+    L = IntertitleLexicon;
   const youtube = location.hostname === 'www.youtube.com';
   if (youtube && window !== top) return;
   const onWatch = () => !youtube || location.pathname === '/watch';
@@ -31,6 +33,7 @@
   }
   const autoAllowed = () => playerPage();
   // Chrome publishes a language list and exposes availability per pair.
+  const translateOption = ':translate';
   const targets = [...P.translatorLanguages];
   const names = new Map(targets.map((code) => [code, F.language(code === 'zh' ? 'zh-Hans' : code)]));
   targets.sort((a, b) => names.get(a).localeCompare(names.get(b)));
@@ -45,6 +48,9 @@
     timer,
     lastCheck = 0;
   let loading = false,
+    customSelection,
+    editingSelection = false,
+    trackLoadError = false,
     translationProblem = false,
     pairVersion = 0,
     scanVersion = 0,
@@ -107,75 +113,129 @@
         lang: t.language,
         label: t.label,
         kind: t.kind === 'captions' ? 'CC' : '',
-        native: t
+        native: t,
+        element: [...video.querySelectorAll('track')].find((el) => el.track === t)
       });
     }
     tracks = list;
     const sig = JSON.stringify(list.map((t) => [t.id, t.lang, t.label, t.kind]));
     if (sig === signature) return;
     signature = sig;
-    const labels = list.map((t) => {
-      const base = t.label || F.language(t.lang);
-      const kind = t.kind?.replace(/closedcaptions?|sdh/i, 'CC').replace(/^subtitles?$/i, '');
-      const redundantAuto = /^auto$/i.test(kind || '') && /auto|自動|자동/i.test(base);
-      const suffix =
-        kind && !redundantAuto && !base.toLowerCase().includes(kind.toLowerCase()) ? ' · ' + kind : '';
-      return base + suffix;
-    });
-    for (const select of [ui.first, ui.second, ui.source]) {
-      const prev = select.value;
+    const previous = [ui.first.value, ui.second.value, ui.source.value];
+    const labels = list.map(trackLabel);
+    for (const select of [ui.first, ui.second, ui.source])
       select.replaceChildren(...list.map((t, i) => new Option(labels[i], t.id)));
-      if (list.some((t) => t.id === prev)) select.value = prev;
-      else if (select === ui.second) select.selectedIndex = list.findIndex((t) => t.lang !== list[0]?.lang);
-    }
-    if (!list.length)
-      for (const s of [ui.first, ui.second, ui.source])
-        s.add(new Option(key ? 'No tracks found' : 'Waiting for tracks…', ''));
-    if (list.length === 1 && !ui.ai.checked)
-      ui.status.textContent =
-        'One provider track is available. Open Advanced translation for a second language.';
-    else if (!list.length)
+    if (!list.length) {
+      ui.first.add(new Option(key ? 'No tracks found' : 'Waiting for tracks…', ''));
       ui.status.textContent = key
-        ? 'The player reported no readable subtitle tracks for this title.'
-        : 'Start the title, then rescan. Reload the streaming tab if playback began before installation.';
-    else if (!run && !translationProblem) ui.status.textContent = '';
-    ui.count.textContent = list.length + ' provider track' + (list.length === 1 ? '' : 's');
-    updatePairs();
+        ? 'This video has no readable subtitles.'
+        : 'Start the video, then rescan for subtitles.';
+    } else {
+      ui.second.prepend(new Option('None', ''));
+      ui.second.add(new Option('Translate with Chrome…', translateOption));
+      if (!run && !trackLoadError && !translationProblem) ui.status.textContent = '';
+    }
+    if (editingSelection && list.some((t) => t.id === previous[0])) {
+      ui.first.value = previous[0];
+      ui.second.value = [...ui.second.options].some((o) => o.value === previous[1]) ? previous[1] : '';
+      ui.source.value = list.some((t) => t.id === previous[2]) ? previous[2] : previous[0];
+      updatePairs();
+    } else {
+      syncSelection();
+    }
     syncLanguages();
-    if (run?.auto && run.ids?.some((id) => !list.some((t) => t.id === id))) {
+    if (run?.auto && run.ids.some((id) => !list.some((t) => t.id === id))) {
       stop();
       autoState = {};
     }
     autoStart();
   }
+  function trackLabel(t) {
+    const base = F.trackName(t.lang, t.label);
+    const kind = t.kind?.replace(/closedcaptions?|sdh/i, 'CC').replace(/^subtitles?$/i, '');
+    const redundantAuto = /^auto$/i.test(kind || '') && /auto|自動|자동/i.test(base);
+    return kind && !redundantAuto && !base.toLowerCase().includes(kind.toLowerCase()) ? base + ' · ' + kind : base;
+  }
+  function syncSelection(selection = run?.selection ?? customSelection) {
+    const defaultFirst = match(P.get('lang.first'));
+    ui.first.value = selection?.first?.id ?? defaultFirst?.id ?? tracks[0]?.id ?? '';
+    if (ui.first.selectedIndex < 0) ui.first.selectedIndex = 0;
+    const first = pick(ui.first);
+    const defaultSecond = match(P.get('lang.second'), first?.id);
+    const second = defaultSecond ?? (!defaultFirst && tracks.find((t) => t.lang !== first?.lang));
+    ui.second.value = selection
+      ? selection.target ? translateOption : selection.second?.id ?? ''
+      : second?.id ?? '';
+    if (ui.second.selectedIndex < 0) ui.second.value = '';
+    ui.source.value = (selection?.target ? selection.second?.id : first?.id) ?? '';
+    if (ui.source.selectedIndex < 0) ui.source.value = ui.first.value;
+    ui.first.dataset.previousTrack = ui.first.value;
+    updatePairs(selection?.target || P.get('lang.second'));
+  }
   function pick(select) {
     return tracks.find((t) => t.id === select.value);
   }
-  function controls() {
-    const translation = ui.ai.checked,
-      first = pick(ui.first);
-    for (const op of ui.second.options) op.disabled = op.value === ui.first.value;
-    if (ui.second.selectedOptions[0]?.disabled)
-      ui.second.selectedIndex = [...ui.second.options].findIndex((o) => !o.disabled);
-    ui.options.hidden = !translation;
-    ui.secondWrap.hidden = translation;
-    const allowed = translation
-      ? Boolean(pick(ui.source) && ui.target.value && !ui.target.selectedOptions[0]?.disabled)
-      : Boolean(pick(ui.second) && ui.first.value !== ui.second.value);
-    ui.apply.disabled = loading || !video || !first || !allowed;
-    for (const field of [ui.first, ui.second, ui.ai, ui.source, ui.target, ui.refresh])
-      field.disabled = loading;
-    ui.stop.hidden = !run;
+  // A selection named by language. second is '' for a single line.
+  function languagePair(selection) {
+    const first = normalize(selection.first.lang || ''),
+      second = selection.target || normalize(selection.second?.lang || '');
+    // A track without a language, or two tracks in one language, cannot be named this way.
+    if (first && first !== second && Boolean(second) === Boolean(selection.second)) return { first, second };
   }
-  async function updatePairs() {
+  function selectedLanguages() {
+    const selection = run?.readers && !translationProblem && (customSelection || carryUsed) && run.selection;
+    const pair = selection && languagePair(selection);
+    if (pair) return { 'lang.first': pair.first, 'lang.second': pair.second };
+  }
+  // The form shows exactly what is playing, so applying it would change nothing.
+  function unchanged(translation) {
+    const playing = run?.readers && !translationProblem && run.selection;
+    if (!playing || playing.first.id !== ui.first.value) return false;
+    return translation
+      ? playing.target === ui.target.value && playing.second?.id === ui.source.value
+      : !playing.target && (playing.second?.id ?? '') === ui.second.value;
+  }
+  function controls() {
+    syncToggle();
+    const on = enabledHere(),
+      translation = ui.second.value === translateOption,
+      first = pick(ui.first);
+    for (const op of ui.second.options) op.disabled = Boolean(first && op.value === first.id);
+    if (ui.second.selectedOptions[0]?.disabled) ui.second.value = '';
+    ui.options.hidden = !translation;
+    const allowed = !translation || Boolean(pick(ui.source) && ui.target.value && !ui.target.selectedOptions[0]?.disabled);
+    ui.apply.disabled = !on || loading || !video || !first || !allowed || unchanged(translation);
+    for (const field of [ui.first, ui.second, ui.source, ui.target, ui.refresh]) field.disabled = loading;
+    const custom = Boolean(customSelection) || carryUsed;
+    const mode = !on
+      ? 'LingoByLine is off on ' + provider
+      : customSelection ? 'Custom for this video'
+        : carryUsed ? 'Custom, kept from earlier in this tab' : 'Following defaults';
+    if (ui.videoMode.textContent !== mode) ui.videoMode.textContent = mode;
+    ui.enableVideo.hidden = on;
+    ui.useDefaults.hidden = ui.customNote.hidden = !on || !custom;
+    ui.useDefaults.disabled = ui.generalUseDefaults.disabled = loading;
+    const languages = selectedLanguages();
+    ui.saveDefaults.hidden = !languages ||
+      Object.entries(languages).every(([key, value]) => P.get(key) === value);
+    ui.refresh.hidden = !trackLoadError && Boolean(tracks.length);
+    const active = run?.readers && run.selection;
+    ui.playingSources[0].textContent = active
+      ? trackLabel(active.first) + ' · ' + provider + ' subtitles'
+      : 'No subtitles playing';
+    ui.playingSources[1].textContent = active?.target
+      ? P.name(active.target) + ' · Chrome translation' + (translationProblem ? ' stopped' : '')
+      : active?.second ? trackLabel(active.second) + ' · ' + provider + ' subtitles' : 'No subtitles playing';
+    syncQuick();
+  }
+  async function updatePairs(before = ui.target.value) {
     const version = ++pairVersion;
     controls();
-    if (!ui.ai.checked) return;
-    const sourceLanguage = normalize(pick(ui.source)?.lang || ''),
-      before = ui.target.value;
+    if (ui.panel.hidden || ui.second.value !== translateOption) return;
+    const sourceLanguage = normalize(pick(ui.source)?.lang || '');
     ui.target.replaceChildren();
     ui.apply.disabled = true;
-    ui.useProvider.hidden = !translationProblem || !pick(ui.second);
+    ui.useProvider.hidden = true;
     ui.hint.textContent = 'Checking language packs on this device…';
     const api = globalThis.Translator;
     const results = await Promise.all(
@@ -207,13 +267,13 @@
     );
     const preferred = [
       before,
+      P.get('lang.second'),
       normalize(navigator.language),
-      normalize(pick(ui.second)?.lang || ''),
       'en',
       ...targets
     ].find((c) => targets.includes(c) && results[targets.indexOf(c)] !== 'unavailable');
     ui.target.selectedIndex = preferred ? targets.indexOf(preferred) : -1;
-    ui.useProvider.hidden = (Boolean(preferred) && !translationProblem) || !pick(ui.second);
+    ui.useProvider.hidden = (Boolean(preferred) && !translationProblem) || !tracks.some((t) => t.id !== ui.first.value);
     ui.hint.textContent = !api
       ? 'Chrome’s built-in Translator is unavailable here. Use desktop Chrome 138 or newer.'
       : !preferred
@@ -230,12 +290,18 @@
       run = null;
     }
     loading = false;
+    notice = '';
     cueStore = new Map();
     lastCueList = null;
     if (ui) {
       ui.transcript.reset();
+      closeCard();
+      lookup?.abort();
+      splitting?.abort();
+      delete ui.host.dataset.words;
       ui.lines.forEach((l) => (l.textContent = ''));
       document.documentElement.classList.remove('intertitles-active');
+      syncNativeVisibility();
       controls();
     }
   }
@@ -270,7 +336,7 @@
       // An explicitly empty catalog belongs to this title too. A player can load
       // the next episode in place without changing its URL or replacing the video.
       if (key && (key !== packet.key || (!list.length && catalog.length))) {
-        translationProblem = false;
+        leaveTitle();
         stop();
       } else if (!key && run?.auto) {
         // An automatic start on placeholder tracks gives way to the real catalog.
@@ -285,10 +351,17 @@
     }
   }
   document.addEventListener('intertitles:catalog', receive);
-  function resetRoute() {
-    translationProblem = false;
+  // A custom pick belongs to its title. Its language pair stays with the tab for the ones after it.
+  function leaveTitle() {
+    customSelection = undefined;
+    carryUsed = false;
+    turnedOffHere = false;
+    editingSelection = trackLoadError = translationProblem = false;
     autoVersion++;
     autoState = {};
+  }
+  function resetRoute() {
+    leaveTitle();
     hideToast();
     stop();
     masterRead?.abort();
@@ -298,7 +371,10 @@
     catalog = [];
     signature = 'reset';
     path = currentPath();
-    if (!onWatch() && ui && !ui.panel.hidden) close();
+    if (!onWatch() && ui) {
+      closeQuick();
+      if (!ui.panel.hidden) close();
+    }
   }
   function scan() {
     if (path !== currentPath()) resetRoute();
@@ -313,6 +389,7 @@
       }
       video = now;
       barSeen = false;
+      pointerUntil = performance.now() + 2500;
       signature = 'rescan';
       if (!video && ui) {
         previewGeometry = undefined;
@@ -327,12 +404,27 @@
   }
   const hideNative = new CSSStyleSheet();
   hideNative.replaceSync(`
-    .intertitles-active video::-webkit-media-text-track-container{visibility:hidden!important}
-    .intertitles-active :is(.player-timedtext,.atvwebplayersdk-captions-overlay,.atvwebplayersdk-captions-text,.dss-subtitle-renderer,.shaka-text-container,.vjs-text-track-display,.bmpui-ui-subtitle-overlay,[data-testid="subtitles-container"],.ytp-caption-window-container,.caption-window),[data-intertitles-resolving] :is(.ytp-caption-window-container,.caption-window){visibility:hidden!important}
+    .intertitles-started video::-webkit-media-text-track-container,.intertitles-active video::-webkit-media-text-track-container{visibility:hidden!important}
+    .intertitles-started :is(.player-timedtext,.atvwebplayersdk-captions-overlay,.atvwebplayersdk-captions-text,.dss-subtitle-renderer,.shaka-text-container,.vjs-text-track-display,.bmpui-ui-subtitle-overlay,[data-testid="subtitles-container"],.ytp-caption-window-container,.caption-window),.intertitles-active :is(.player-timedtext,.atvwebplayersdk-captions-overlay,.atvwebplayersdk-captions-text,.dss-subtitle-renderer,.shaka-text-container,.vjs-text-track-display,.bmpui-ui-subtitle-overlay,[data-testid="subtitles-container"],.ytp-caption-window-container,.caption-window),[data-intertitles-resolving] :is(.ytp-caption-window-container,.caption-window){visibility:hidden!important}
   `);
+  // The site's own captions give way while LingoByLine loads or shows its lines, and stay when it has none to show.
+  function syncNativeVisibility() {
+    document.documentElement.classList.toggle('intertitles-started', Boolean(run) && enabledHere());
+  }
   function setLine(index, text) {
     const line = ui.lines[index];
-    if (line.textContent === text) return false;
+    const same = line.textContent === text;
+    if (index === 0) {
+      // Line 1 is built from word spans when word cards can work on it. Its text stays the same.
+      const lang = text && wordsLanguage();
+      const stamp = lang ? [lang, W.revision, joinsRevision].join(':') : '';
+      if (same && (line.dataset.words || '') === stamp) return false;
+      if (!same) closeCard();
+      writeWords(line, text, stamp);
+      if (card) markCard();
+      return !same;
+    }
+    if (same) return false;
     line.textContent = text;
     return true;
   }
@@ -373,18 +465,81 @@
           s.cache.set(source, result);
         })
         .catch(() => {
-          if (run !== s) return;
-          s.translator.destroy();
-          s.translator = null;
-          setLine(1, '');
-          translationProblem = true;
-          showError('Chrome translation stopped. Press Show subtitles to retry.', true);
+          if (run === s) translationFailed(s);
         })
         .finally(() => {
           s.translating = false;
         });
     }
     return '';
+  }
+  function translationFailed(s) {
+    // A line and a batch can fail together when the model goes away.
+    if (!s.translator) return;
+    s.translator.destroy();
+    s.translator = null;
+    setLine(1, '');
+    showError(
+      quickOpen()
+        ? 'Chrome translation stopped. Pick the translation again to retry.'
+        : 'Chrome translation stopped. Choose Apply to this video to retry.',
+      { translation: true, keepPlaying: true }
+    );
+  }
+  // One request for a batch of cues, each behind a numbered marker. Chrome can fold line breaks,
+  // so every marker is checked before any cue is given its text. Returns nothing when they do not line up.
+  async function translateBatch(s, batch) {
+    const text = batch.length === 1
+      ? batch[0].text
+      : batch.map((cue, i) => '⟦' + (i + 1) + '⟧ ' + cue.text).join('\n');
+    const result = (await s.translator.translate(text, { signal: s.controller.signal })).trim();
+    if (!result) return;
+    if (batch.length === 1) return [result];
+    const markers = [...result.matchAll(/⟦(\d+)⟧/g)];
+    if (
+      markers.length !== batch.length ||
+      markers[0].index !== 0 ||
+      markers.some((mark, i) => mark[1] !== String(i + 1))
+    ) return;
+    const texts = markers.map((mark, i) => result.slice(mark.index + mark[0].length, markers[i + 1]?.index).trim());
+    if (texts.every((text) => text && !/[⟦⟧]/.test(text))) return texts;
+  }
+  // A complete track is translated in the background, a batch at a time, starting where playback is.
+  // Lines that play before their batch is in are translated one at a time, as they are for a live track.
+  const trackBatch = 40,
+    translatingTrack = 'Translating the subtitle track…';
+  async function translateTrack(s) {
+    try {
+      const all = await s.readers[1].all();
+      if (run !== s || !s.translator) return;
+      const cues = all.filter((cue) => cue.text.trim() && !/[⟦⟧]/.test(cue.text));
+      const batches = [];
+      for (let i = 0; i < cues.length; i += trackBatch) batches.push(cues.slice(i, i + trackBatch));
+      const done = [];
+      while (batches.length) {
+        // Playback may have moved since the last batch. The lines about to play come first.
+        const now = (s.native[1] ? video?.currentTime : titleTime) || 0;
+        const ahead = batches.findIndex((batch) => batch.at(-1).end > now);
+        const [batch] = batches.splice(Math.max(0, ahead), 1);
+        const texts = await translateBatch(s, batch);
+        if (run !== s || !s.translator) return;
+        if (!texts) continue;
+        batch.forEach((cue, i) => done.push({ ...cue, text: texts[i] }));
+        s.translatedTrack = T.indexed([...done]);
+      }
+    } catch (error) {
+      if (run === s && error?.name !== 'QuotaExceededError') translationFailed(s);
+    } finally {
+      if (run === s && ui.status.textContent === translatingTrack) ui.status.textContent = '';
+    }
+  }
+  function readSecond(s, time, request = false) {
+    if (!s.translate) return s.readers[1](time);
+    if (!s.translator) return '';
+    const ready = s.translatedTrack?.(time);
+    if (ready) return ready;
+    const source = s.readers[1](time);
+    return request ? translated(s, source) : s.cache.get(source) || '';
   }
   const disney = location.hostname.endsWith('disneyplus.com');
   let titleTime;
@@ -405,13 +560,17 @@
     const videoTop = Math.max(0, host.top, rect.top),
       videoBottom = Math.min(innerHeight, host.bottom, rect.bottom),
       height = Math.max(0, videoBottom - videoTop) / scaleY;
-    const size = Math.min(50, Math.max(15, width * 0.027));
-    if (!ui.panel.hidden && width && height) {
-      const geometry = width + ':' + height;
+    // The sample in Appearance shows the whole frame, also while part of the video is off screen
+    // or clipped by its player (YouTube parks an unstarted video above its own player).
+    const frameWidth = rect.width / scaleX,
+      frameHeight = rect.height / scaleY;
+    if (!ui.panel.hidden && frameWidth && frameHeight) {
+      const geometry = frameWidth + ':' + frameHeight;
       if (geometry !== previewGeometry) {
         previewGeometry = geometry;
-        ui.host.style.setProperty('--preview-font-ratio', 100 * size / height);
-        ui.host.style.setProperty('--preview-pixel-ratio', 100 / height);
+        const size = Math.min(50, Math.max(15, frameWidth * 0.027));
+        ui.host.style.setProperty('--preview-font-ratio', 100 * size / frameHeight);
+        ui.host.style.setProperty('--preview-pixel-ratio', 100 / frameHeight);
       }
     }
     if (!s?.readers) return;
@@ -429,16 +588,26 @@
     readClock();
     if (!video.paused) s.autoPaused = false;
     const top = showing ? s.readers[0](s.native[0] ? time : titleTime) : '',
-      lower = showing && (!s.translate || s.translator) ? s.readers[1](s.native[1] ? time : titleTime) : '';
+      second = showing && run === s ? readSecond(s, s.native[1] ? time : titleTime, true) : '';
     if (run !== s) return;
     const layout = [width, height, ui.appearance.revision, side.right, side.bottom].join(':');
     const changed = layout !== s.layout;
     s.layout = layout;
-    const second = s.translate ? (s.translator ? translated(s, lower) : '') : lower;
     if (showing) autoPause(s, s.native[0] ? time : titleTime);
     const laneBottom = videoBottom - side.bottom * scaleY;
     if (setLine(0, top) || changed) fitLine(0, videoTop, laneBottom);
     if (setLine(1, second) || changed) fitLine(1, videoTop, laneBottom);
+    // Words take the pointer only while the video is paused on a line.
+    const hover = Boolean(ui.lines[0].dataset.words) && video.paused && !video.ended && !video.seeking;
+    if (hover !== ('words' in ui.host.dataset)) {
+      if (hover) ui.host.dataset.words = '';
+      else {
+        delete ui.host.dataset.words;
+        closeCard();
+      }
+    }
+    if (card) placeCard();
+    if (hover) regroup();
     if (!ui.transcript.panel.hidden) {
       placeTranscript(videoBox());
       refreshTranscript(s.native[0] ? time : titleTime);
@@ -583,8 +752,7 @@
   function secondText(cue) {
     const s = run;
     if (!s?.readers) return '';
-    const lower = s.readers[1]((cue.start + cue.end) / 2);
-    return s.translate ? s.cache.get(lower) || '' : lower;
+    return readSecond(s, (cue.start + cue.end) / 2);
   }
   function refreshTranscript(t) {
     if (!run?.readers) {
@@ -627,10 +795,13 @@
     // Shift and other modifiers stay with the player (YouTube uses Shift+P and Shift+N).
     if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return;
     if (!ui || !video || !playerPage() || !e.code || !P.keyCode.test(e.code)) return;
-    if (path.includes(ui.panel) || path.includes(ui.menu)) return;
+    if (path.includes(ui.panel) || path.includes(ui.quick) || path.includes(ui.welcome)) return;
+    if (!P.get('shortcuts.enabled')) return;
     const action = Object.keys(P.shortcuts).find((a) => P.get('shortcut.' + a) === e.code);
-    // While LingoByLine is off every key belongs to the player, including S for Netflix's Skip Intro.
-    if (!action || !enabledHere()) return;
+    if (!action) return;
+    // While LingoByLine is off, keys belong to the player (Netflix skips intros with S).
+    // The toggle key only undoes a switch-off made on this page.
+    if (!enabledHere() && !(action === 'toggle' && turnedOffHere)) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     swallowed.add(e.code);
@@ -668,6 +839,13 @@
     }
   }
   function editShortcuts() {
+    ui.shortcutsEnabled.onchange = () => {
+      editingShortcut = null;
+      ui.shortcutsStatus.textContent = '';
+      P.set({ 'shortcuts.enabled': ui.shortcutsEnabled.checked }).catch(() => {
+        ui.shortcutsStatus.textContent = 'Chrome could not save your shortcut setting.';
+      });
+    };
     for (const [action, key] of Object.entries(ui.shortcutKeys)) {
       key.onclick = () => {
         editingShortcut = editingShortcut === action ? null : action;
@@ -709,52 +887,169 @@
     ui.shortcutsDone.onclick = close;
   }
 
-  function showError(message, keepPlaying = false) {
-    const auto = run?.auto;
+  // translation: Chrome's translator failed, and the subtitle tracks themselves are fine.
+  function showError(message, { translation = false, keepPlaying = false } = {}) {
+    const failed = run;
+    translationProblem = translation;
+    trackLoadError = !translation;
     if (!keepPlaying) stop();
     message ||= 'Could not load these subtitles. Rescan and try again.';
-    // Automatic starts report problems without covering the video with the full dialog.
-    if (auto && ui.panel.hidden) {
+    notice = message;
+    ui.status.textContent = message;
+    // The button's tooltip gives the reason too.
+    syncToggle();
+    if (failed?.auto && ui.panel.hidden) {
       toast(message, 'Open settings', () => open('tracks'));
       return;
     }
-    // The retry controls live in Tracks. Leave an open Appearance tab in place.
-    if (!ui.panel.hidden && ui.editingAppearance) message += ' Open Tracks to continue.';
-    if (ui.panel.hidden) {
+    if (!ui.panel.hidden && ui.editingAppearance) ui.status.textContent += ' Open This video to continue.';
+    const opened = ui.panel.hidden && !quickOpen();
+    if (opened) {
       previousFocus = document.activeElement;
       ui.showTracks(false);
       ui.panel.hidden = false;
     }
-    if (translationProblem) {
-      ui.advanced.open = true;
-      ui.useProvider.hidden = !pick(ui.second);
+    // The form shows the pick that failed, ready to retry. A panel that was closed has lists to fill first.
+    if ((translation || opened) && failed) {
+      editingSelection = false;
+      syncSelection(failed.selection);
     }
-    ui.status.textContent = message;
+    controls();
   }
-  let applying = false;
   function apply() {
     if (ui.apply.disabled) return;
-    const ai = ui.ai.checked,
-      first = pick(ui.first),
-      second = pick(ai ? ui.source : ui.second);
-    const started = start({ first, second, target: ai ? ui.target.value : '' });
-    const remember = { [enabledKey]: true };
-    // The first manual choice becomes the default pair.
-    if (!P.get('lang.first') && normalize(first.lang || '')) {
-      remember['lang.first'] = normalize(first.lang);
-      const other = ai ? ui.target.value : normalize(second.lang || '');
-      if (other && other !== remember['lang.first']) remember['lang.second'] = other;
+    const translation = ui.second.value === translateOption;
+    const selection = {
+      first: pick(ui.first),
+      second: pick(translation ? ui.source : ui.second),
+      target: translation ? ui.target.value : ''
+    };
+    return choose(selection);
+  }
+  // A pick made by hand for this video, from settings or the options popover.
+  function choose(selection) {
+    autoVersion++;
+    editingSelection = false;
+    customSelection = selection;
+    carryUsed = false;
+    const pair = languagePair(selection);
+    setCarry(pair && { ...pair, translated: Boolean(selection.target) });
+    autoState = { done: true };
+    return start(selection);
+  }
+
+  // The options popover: tracks for this video, applied the moment one is picked.
+  const quickTranslate = 'quick:translate',
+    quickOther = 'quick:other';
+  const quickOpen = () => Boolean(ui && !ui.quick.hidden);
+  const quickAvailability = new Map();
+  let quickSignature = '';
+  // What plays, or what would start: the same selection the This video tab shows.
+  function shownSelection() {
+    if (run?.selection) return run.selection;
+    const translation = ui.second.value === translateOption;
+    return {
+      first: pick(ui.first),
+      second: pick(translation ? ui.source : ui.second),
+      target: translation ? ui.target.value || P.get('lang.second') : ''
+    };
+  }
+  // One entry translates line 1's own track into the default line 2 language.
+  function quickTarget(first) {
+    const native = P.get('lang.second'),
+      source = normalize(first?.lang || '');
+    if (!globalThis.Translator || !native || !source || native === source) return;
+    if (!targets.includes(native) || !targets.includes(source)) return;
+    const pair = source + '>' + native;
+    if (!quickAvailability.has(pair)) {
+      quickAvailability.set(pair, '');
+      globalThis.Translator.availability({ sourceLanguage: source, targetLanguage: native })
+        .catch(() => 'unavailable')
+        .then((state) => {
+          quickAvailability.set(pair, state);
+          syncQuick();
+        });
     }
-    // The write notifies synchronously. It must not restart the run that just began.
-    applying = true;
-    try {
-      P.set(remember).catch(() => {});
-    } finally {
-      applying = false;
+    return { native, unavailable: quickAvailability.get(pair) === 'unavailable' };
+  }
+  function syncQuick() {
+    if (!quickOpen()) return;
+    const on = enabledHere(),
+      shown = shownSelection(),
+      first = shown.first,
+      // A translation that failed is not playing. Showing None lets the same entry be picked again.
+      second = translationProblem ? undefined : shown.second,
+      target = translationProblem ? '' : shown.target,
+      offer = quickTarget(first),
+      oneTap = Boolean(target && offer && target === offer.native && second?.id === first?.id),
+      other = target && !oneTap ? 'Chrome translation · ' + P.name(target) : '';
+    const sig = JSON.stringify([tracks.map((t) => [t.id, trackLabel(t)]), first?.id, offer, other, ui.first.options[0]?.text]);
+    if (sig !== quickSignature) {
+      quickSignature = sig;
+      const options = () => tracks.map((t) => new Option(trackLabel(t), t.id));
+      ui.quickFirst.replaceChildren(...(tracks.length ? options() : [new Option(ui.first.options[0]?.text || '', '')]));
+      const seconds = [new Option('None', ''), ...options()];
+      for (const op of seconds) op.disabled = Boolean(first && op.value === first.id);
+      if (offer) {
+        const op = new Option('Translate to ' + P.name(offer.native) + (offer.unavailable ? ' · unavailable' : ''), quickTranslate);
+        op.disabled = offer.unavailable && !oneTap;
+        seconds.push(op);
+      }
+      if (other) seconds.push(new Option(other, quickOther));
+      ui.quickSecond.replaceChildren(...seconds);
     }
-    // A manual choice settles this title. If it fails, the watcher must not start the defaults over the error.
-    autoState = { id: currentPath() + '\n' + key, sig: signature, done: true };
-    return started;
+    ui.quickFirst.value = first?.id ?? '';
+    ui.quickSecond.value = oneTap ? quickTranslate : other ? quickOther : second?.id ?? '';
+    ui.quickEnable.hidden = on;
+    ui.quickFirst.disabled = ui.quickSecond.disabled = !on || !tracks.length;
+    for (const input of ui.quick.querySelectorAll('input')) input.disabled = !on;
+  }
+  function quickChoose() {
+    const first = tracks.find((t) => t.id === ui.quickFirst.value);
+    if (!first || !enabledHere()) return syncQuick();
+    const value = ui.quickSecond.value,
+      shown = shownSelection();
+    let selection = { first, second: tracks.find((t) => t.id === value && t.id !== first.id), target: '' };
+    if (value === quickTranslate) {
+      const offer = quickTarget(first);
+      if (offer && !offer.unavailable) selection = { first, second: first, target: offer.native };
+    } else if (value === quickOther && shown.second) selection = { first, second: shown.second, target: shown.target };
+    // Create the translator inside this change event, so Chrome may download a language pack.
+    choose(selection);
+    syncSelection(selection);
+  }
+  function placeQuick() {
+    const b = toggle.more.getBoundingClientRect();
+    if (!b.width) return closeQuick();
+    const host = ui.host.getBoundingClientRect();
+    const scaleX = host.width / ui.host.offsetWidth || 1,
+      scaleY = host.height / ui.host.offsetHeight || 1;
+    ui.quick.style.maxHeight = ui.host.offsetHeight - 16 + 'px';
+    const width = ui.quick.offsetWidth,
+      height = ui.quick.offsetHeight;
+    const right = (b.right - host.left) / scaleX;
+    const above = (b.top - host.top) / scaleY - height - 8,
+      below = (b.bottom - host.top) / scaleY + 8;
+    ui.quick.style.left = Math.max(8, Math.min(right - width, ui.host.offsetWidth - width - 8)) + 'px';
+    ui.quick.style.top = (above >= 8 || below + height > ui.host.offsetHeight ? Math.max(8, above) : below) + 'px';
+  }
+  function openQuick() {
+    if (!onWatch()) return;
+    ui.quick.hidden = false;
+    toggle.more.setAttribute('aria-expanded', 'true');
+    ui.quickStatus.textContent = ui.status.textContent;
+    scan();
+    mount();
+    syncQuick();
+    placeQuick();
+    (ui.quickEnable.hidden ? ui.quickFirst : ui.quickEnable).focus({ preventScroll: true });
+  }
+  function closeQuick(restoreFocus = false) {
+    if (!quickOpen()) return;
+    ui.quick.hidden = true;
+    ui.quickStatus.textContent = '';
+    toggle.more.setAttribute('aria-expanded', String(!ui.panel.hidden));
+    if (restoreFocus) toggle.more.focus({ preventScroll: true });
   }
   // selection: { first, second (track, or translation source when target is set), target }
   async function start(selection, auto = false) {
@@ -763,15 +1058,19 @@
     hideToast();
     loading = true;
     const ai = Boolean(selection.target);
+    trackLoadError = translationProblem = false;
     const s = {
       controller: new AbortController(),
       modes: new Map(),
       cache: new Map(),
       translate: ai,
       auto,
+      selection,
       ids: [selection.first, selection.second].filter(Boolean).map((t) => t.id)
     };
     run = s;
+    syncNativeVisibility();
+    if (auto && !editingSelection) syncSelection(selection);
     const signal = s.controller.signal;
     // A seek leaves the watched line behind. Auto-pause starts over where playback lands.
     video.addEventListener('seeking', () => (s.watched = null), { signal });
@@ -833,21 +1132,31 @@
       document.documentElement.classList.add('intertitles-active');
       ui.lines[0].lang = selected[0].lang || '';
       ui.lines[1].lang = ai ? targetLanguage : selected[1]?.lang || '';
-      ui.status.textContent = 'Subtitles are on.';
-      if (!auto && !ui.editingAppearance) close();
+      ui.status.textContent = ai && second.all ? translatingTrack : '';
+      if (ai && second.all) void translateTrack(s);
       render();
-    } catch (error) {
-      if (run === s) {
-        translationProblem = modelFailed;
-        showError(modelFailed
-          ? 'Chrome could not start this language pair. Check the connection for the first download, then press Show subtitles to retry.'
-          : error?.message);
+      void syncWordsHint();
+      if (sceneTime !== undefined) {
+        const time = sceneTime;
+        sceneTime = undefined;
+        seekTo(time);
       }
+    } catch (error) {
+      if (run === s)
+        showError(
+          modelFailed
+            ? 'Chrome could not start this language pair. Check the connection for the first download, then ' +
+                (quickOpen() ? 'pick it again' : 'choose Apply to this video') + ' to retry.'
+            : error?.message,
+          { translation: modelFailed }
+        );
     }
   }
   function close() {
     if (ui.panel.hidden) return;
     ui.panel.hidden = true;
+    toggle.more.setAttribute('aria-expanded', 'false');
+    editingSelection = false;
     if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     if (!run) {
       clearInterval(timer);
@@ -858,6 +1167,43 @@
   // Automatic start with the saved default languages.
   let autoState = {},
     autoVersion = 0;
+  // The last custom pick in this tab, by language: { first, second, translated }, second '' for one line.
+  // Later titles that have the same languages start with it in place of the defaults, until Use defaults.
+  let carry,
+    carryLoaded = false,
+    carryUsed = false;
+  const validPair = (v) =>
+    typeof v?.first === 'string' && Boolean(v.first) && normalize(v.first) === v.first &&
+    typeof v.second === 'string' && (!v.second || normalize(v.second) === v.second) && v.first !== v.second &&
+    typeof v.translated === 'boolean';
+  // A title can play the pair when it has line 1's language and, unless Chrome translated line 2, line 2's.
+  function carries() {
+    const first = carry && match(carry.first);
+    return Boolean(first && (carry.translated || !carry.second || match(carry.second, first.id)));
+  }
+  function tabLanguages(message) {
+    try {
+      return chrome.runtime.sendMessage({ type: 'tab-languages', ...message }).catch(() => {});
+    } catch {
+      // The extension was reloaded under this page.
+      return Promise.resolve();
+    }
+  }
+  const carryReady = tabLanguages().then((saved) => {
+    // A pick made before this answer arrived is newer than what was saved.
+    if (!carryLoaded && validPair(saved?.value)) {
+      const { first, second, translated } = saved.value;
+      carry = { first, second, translated };
+    }
+    carryLoaded = true;
+  });
+  function setCarry(pair) {
+    const same = ['first', 'second', 'translated'].every((k) => pair?.[k] === carry?.[k]);
+    if (carryLoaded && same) return;
+    carryLoaded = true;
+    carry = pair;
+    tabLanguages({ value: pair ?? null });
+  }
   function match(code, exclude) {
     if (!code) return;
     const candidates = tracks.filter((t) => t.id !== exclude && normalize(t.lang || '') === code);
@@ -865,13 +1211,37 @@
   }
   function autoStart(force = false) {
     if (!ui || !video || run || loading || !enabledHere() || !autoAllowed() || !onWatch()) return;
+    if (customSelection) {
+      if (autoState.done && !force) return;
+      if (!tracks.length) return;
+      // A player that replaces its video gives its native tracks new ids. The same track is found again by its name.
+      const again = (t, taken) =>
+        tracks.find((x) => x.id === t.id) ||
+        tracks.find((x) => x !== taken && x.lang === t.lang && x.label === t.label && x.kind === t.kind);
+      const { first, second, target } = customSelection;
+      const currentFirst = again(first),
+        currentSecond = second && (second.id === first.id ? currentFirst : again(second, currentFirst));
+      if (currentFirst && (!second || currentSecond)) {
+        customSelection = { first: currentFirst, second: currentSecond, target };
+        autoState = { done: true };
+        start(customSelection);
+        // The form was filled before the pick was found again.
+        if (!editingSelection) syncSelection();
+        return;
+      }
+      // The pick is gone from this title. Its languages, kept for the tab, or the defaults take over below.
+      customSelection = undefined;
+    }
     const id = currentPath() + '\n' + key;
     if (!force && autoState.id === id && (autoState.done || autoState.sig === signature)) return;
     autoState = { id, sig: signature, done: false };
     if (!tracks.length) return;
-    const learning = P.get('lang.first'),
-      native = P.get('lang.second');
+    carryUsed = carries();
+    const learning = carryUsed ? carry.first : P.get('lang.first'),
+      native = carryUsed ? carry.second : P.get('lang.second');
     if (!learning) {
+      // The first-run card asks the same question.
+      if (welcomeDue()) return;
       autoState.done = true;
       toast('Choose the languages LingoByLine should show.', 'Choose languages', () => open('general'));
       return;
@@ -879,7 +1249,9 @@
     const first = match(learning);
     // The catalog can still grow, so a missing language is retried on the next change.
     if (!first) {
-      toast('This title has no ' + P.name(learning) + ' subtitles.', 'Choose tracks', () => open('tracks'));
+      notice = 'This title has no ' + P.name(learning) + ' subtitles.';
+      syncToggle();
+      toast(notice, 'Choose subtitles for this video', () => open('tracks'));
       return;
     }
     autoState.done = true;
@@ -904,25 +1276,61 @@
       .then((state) => {
         if (!current() || run || loading || !enabledHere()) return;
         if (state === 'available') return translate();
-        // A click on our own switch still counts as permission to download.
-        if (state !== 'unavailable' && switchedAt > performance.now() - 4000 && navigator.userActivation?.isActive)
-          return translate();
         start({ first }, true);
         if (state === 'unavailable') toast(missing + ', and Chrome cannot translate into it here.');
         // Downloading a language pack needs a click.
         else toast(missing + '. Chrome can translate them on this device.', 'Translate', translate);
       });
   }
-  let switchedAt = -Infinity;
+  // Set when LingoByLine is switched off from this page. Its shortcut switches it back on while the
+  // message that says so is showing. After that the key belongs to the site's player again.
+  let turnedOffHere = false;
   function setEnabled(on) {
-    if (navigator.userActivation?.isActive) switchedAt = performance.now();
+    if (on === enabledHere()) return;
+    // The change applies at once: onPrefs has already run when set() returns.
     P.set({ [enabledKey]: on }).catch(() => toast('Chrome could not save this setting.'));
+    if (!on) {
+      const code = P.get('shortcuts.enabled') && playerPage() && P.get('shortcut.toggle');
+      toast('LingoByLine off' + (code ? ' · press ' + P.keyLabel(code) + ' to turn it back on' : ''));
+      turnedOffHere = true;
+    } else if (ui.toast.hidden) toast('LingoByLine on');
+  }
+  // The button shows whether subtitles are on, and whether there is anything to show.
+  let notice = '';
+  function syncToggle() {
+    if (!toggle) return;
+    if (!enabledHere()) return toggle.setState('off');
+    if (run?.readers) return toggle.setState('on');
+    const why = loading
+      ? 'Loading subtitles…'
+      : !customSelection && !carryUsed && !P.get('lang.first')
+        ? 'Choose your languages in settings.'
+        : notice || (tracks.length ? 'No subtitles are showing.' : 'No subtitles found for this title yet.');
+    toggle.setState('waiting', 'LingoByLine is on. ' + why);
+  }
+  // First run: no learning language yet, and the card has not been answered.
+  const welcomeDue = () => !P.get('lang.first') && !P.get('onboarding.done');
+  function syncWelcome() {
+    const codes = P.languageOptions(tracks.map((t) => normalize(t.lang || '')).filter(Boolean));
+    for (const select of [ui.welcomeFirst, ui.welcomeSecond]) {
+      // The card always sets up two lines, so a default of none falls back to the browser's language.
+      const before = select.options.length
+        ? select.value
+        : select === ui.welcomeFirst ? '' : P.get('lang.second') || normalize(navigator.language) || 'en';
+      const options = codes.map((c) => new Option(P.name(c), c));
+      if (select === ui.welcomeFirst) options.unshift(new Option('Choose a language', ''));
+      select.replaceChildren(...options);
+      select.value = before;
+      if (select.selectedIndex < 0) select.selectedIndex = 0;
+    }
+    ui.welcomeStart.disabled = !ui.welcomeFirst.value || ui.welcomeFirst.value === ui.welcomeSecond.value;
   }
 
   // Toast and floating button live over the video.
   let toastTimer;
   function toast(text, label, action) {
     if (!ui) return;
+    turnedOffHere = false;
     clearTimeout(toastTimer);
     ui.toastText.textContent = text;
     ui.toastAction.hidden = !label;
@@ -937,6 +1345,7 @@
   }
   function hideToast() {
     clearTimeout(toastTimer);
+    turnedOffHere = false;
     if (ui) ui.toast.hidden = true;
   }
   function videoBox() {
@@ -959,84 +1368,75 @@
     };
   }
   let barSeen = false,
-    pointerUntil = 0,
-    quick = false;
-  function place() {
-    if (!ui || !toggle) return;
-    if (!video?.isConnected || !playerPage()) {
-      toggle.host.remove();
-      ui.float.hidden = ui.toast.hidden = ui.transcript.panel.hidden = true;
-      closeMenu();
-      return;
-    }
-    const menuOpen = !ui.menu.hidden || toggle.host.shadowRoot.activeElement;
-    const spot = IntertitleControlBar.locate(service, video, { deep: !quick });
+    pointerUntil = 0;
+  // The button lives in the player's own control bar when one is found, and floats over the video otherwise.
+  // mode 'layout' keeps a docked button where it is. 'quick' looks for the bar without walking shadow roots.
+  function dock(box, mode) {
+    const host = toggle.host;
+    // A small player has no room for the name.
+    host.toggleAttribute('data-brief', box.width < 640);
+    if (mode === 'layout' && host.isConnected && host.dataset.native) return true;
+    const spot = IntertitleControlBar.locate(service, video, { deep: mode !== 'quick' });
     if (spot) {
       barSeen = true;
-      toggle.host.removeAttribute('data-floating');
-      toggle.host.style.setProperty('--intertitles-height', spot.height + 'px');
-      if (toggle.host.parentNode !== spot.parent || toggle.host.nextSibling !== spot.before)
-        spot.parent.insertBefore(toggle.host, spot.before);
-      ui.float.hidden = true;
-    } else if (barSeen && !menuOpen) {
-      // The service hides its controls while idle. Ours hides with them, unless its menu is in use.
+      host.dataset.native = 'true';
+      host.style.setProperty('--h', spot.height + 'px');
+      if (host.parentNode !== spot.parent || host.nextSibling !== spot.before) {
+        const focused = host.shadowRoot.activeElement;
+        spot.parent.insertBefore(host, spot.before);
+        focused?.focus({ preventScroll: true });
+      }
+      return true;
+    }
+    if (barSeen && !host.shadowRoot.activeElement && !quickOpen()) {
+      // The player hides its controls while idle. Ours hides with them, and must not stay behind on its own.
+      if (host.parentNode !== ui.float && host.getClientRects().length) host.remove();
+      return true;
+    }
+    if (host.parentNode !== ui.float) {
+      delete host.dataset.native;
+      host.style.removeProperty('--h');
+      ui.float.append(host);
+    }
+    return false;
+  }
+  function place(mode) {
+    if (!ui || !toggle) return;
+    if (!video?.isConnected || !playerPage()) {
       if (toggle.host.parentNode !== ui.float) toggle.host.remove();
-      ui.float.hidden = true;
-    } else {
-      if (toggle.host.parentNode !== ui.float) ui.float.append(toggle.host);
-      toggle.host.setAttribute('data-floating', '');
-      ui.float.hidden = false;
+      ui.float.hidden = ui.toast.hidden = ui.welcome.hidden = ui.transcript.panel.hidden = true;
+      closeQuick();
+      return;
     }
     const box = videoBox();
+    const docked = dock(box, mode);
+    ui.float.hidden = !box.width || !box.height || docked;
     placeTranscript(box);
     if (!run?.readers && !ui.transcript.panel.hidden) ui.transcript.setCues([]);
     if (!ui.float.hidden) {
-      ui.float.style.left = box.left + box.width - lane(box.width, box.height).right - 12 + 'px';
-      ui.float.style.top = box.top + 12 + 'px';
+      // Bottom right, above where control bars sit. A short video has no room there.
+      const side = lane(box.width, box.height),
+        low = box.height - side.bottom >= 220;
+      ui.float.style.left = box.left + box.width - side.right - 12 + 'px';
+      ui.float.style.top = (low ? box.top + box.height - side.bottom - 88 - 34 : box.top + 12) + 'px';
       ui.float.style.transform = 'translateX(-100%)';
-      const awake =
-        video.paused ||
-        performance.now() < pointerUntil ||
-        !ui.menu.hidden ||
-        toggle.host.shadowRoot.activeElement;
+      const awake = video.paused || performance.now() < pointerUntil || toggle.host.shadowRoot.activeElement || quickOpen();
       ui.float.classList.toggle('idle', !awake);
+    }
+    const welcome = welcomeDue() && box.width >= 300 && box.height >= 240;
+    if (welcome && ui.welcome.hidden) syncWelcome();
+    ui.welcome.hidden = !welcome;
+    if (welcome) {
+      ui.welcome.style.left = box.left + box.width / 2 + 'px';
+      ui.welcome.style.top = box.top + 16 + 'px';
     }
     if (!ui.toast.hidden) {
       ui.toast.style.left = box.left + box.width / 2 + 'px';
-      ui.toast.style.top = box.top + 16 + 'px';
+      ui.toast.style.top = box.top + 16 + (welcome ? ui.welcome.offsetHeight + 8 : 0) + 'px';
     }
-    if (!ui.menu.hidden) placeMenu();
-  }
-  function placeMenu() {
-    const host = ui.host.getBoundingClientRect();
-    const scaleX = host.width / ui.host.offsetWidth || 1,
-      scaleY = host.height / ui.host.offsetHeight || 1;
-    const b = toggle.more.getBoundingClientRect();
-    if (!b.width) return closeMenu();
-    const width = ui.menu.offsetWidth,
-      height = ui.menu.offsetHeight;
-    const right = (b.right - host.left) / scaleX;
-    const left = Math.min(Math.max(8, right - width), ui.host.offsetWidth - width - 8);
-    const below = (b.bottom - host.top) / scaleY + 8,
-      above = (b.top - host.top) / scaleY - height - 8;
-    ui.menu.style.left = left + 'px';
-    ui.menu.style.top = (above >= 8 && below + height > ui.host.offsetHeight ? above : below) + 'px';
-  }
-  function openMenu() {
-    ui.menu.hidden = false;
-    toggle.more.setAttribute('aria-expanded', 'true');
-    mount();
-    placeMenu();
-    ui.menu.querySelector('input').focus({ preventScroll: true });
-  }
-  function closeMenu(restoreFocus = false) {
-    if (ui.menu.hidden) return;
-    ui.menu.hidden = true;
-    toggle.more.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) toggle.more.focus({ preventScroll: true });
+    if (quickOpen()) placeQuick();
   }
 
-  // Preferences reflected in the overlay and both control surfaces.
   let languageSignature = '';
   function syncLanguages() {
     if (!ui) return;
@@ -1047,38 +1447,54 @@
       languageSignature = sig;
       for (const select of [ui.langFirst, ui.langSecond]) {
         const options = codes.map((c) => new Option(P.name(c), c));
-        if (select === ui.langFirst) options.unshift(new Option('Choose a language', ''));
+        options.unshift(new Option(select === ui.langFirst ? 'Choose a language' : 'None', ''));
         select.replaceChildren(...options);
       }
+      // The first-run card lists the same languages, and keeps what was chosen on it.
+      if (!ui.welcome.hidden) syncWelcome();
     }
     ui.langFirst.value = P.get('lang.first');
     ui.langSecond.value = P.get('lang.second');
-    ui.swap.disabled = !P.get('lang.first');
+    ui.swap.disabled = !P.get('lang.first') || !P.get('lang.second');
   }
   function syncPrefs() {
     if (!ui) return;
-    const on = enabledHere();
-    toggle.setOn(on);
-    for (const input of ui.enabled) input.checked = on;
+    syncToggle();
+    ui.enabled.checked = enabledHere();
+    for (const [id, input] of Object.entries(ui.serviceSwitches)) input.checked = P.get('enabled.' + id);
     for (const line of ['first', 'second']) {
       const value = P.get('visibility.' + line);
       ui.host.dataset[line] = value;
       for (const inputs of ui.visibility[line]) inputs[value].checked = true;
     }
     for (const input of ui.autoPause) input.checked = P.get('autoPause');
-    ui.transcriptSwitch.checked = transcriptOpen();
+    for (const input of ui.transcriptSwitch) input.checked = transcriptOpen();
+    for (const input of ui.wordsSwitch) input.checked = P.get('words.enabled');
+    ui.wordsLanguage.value = P.get('words.language');
+    ui.wordsLanguage.disabled = !P.get('words.enabled');
+    void syncWordsHint();
+    ui.shortcutsEnabled.checked = P.get('shortcuts.enabled');
     syncShortcuts();
     syncLanguages();
+    controls();
   }
   function onPrefs(changed) {
     syncPrefs();
+    if (changed.some((k) => k.startsWith('words.'))) closeCard();
     if (changed.includes('transcript.open')) {
       place();
       if (run) run.layout = '';
       render();
     }
+    if (changed.some((k) => k === 'lang.first' || k === 'onboarding.done')) {
+      // Languages chosen anywhere answer the first-run card for good.
+      if (P.get('lang.first') && !P.get('onboarding.done')) P.set({ 'onboarding.done': true }).catch(() => {});
+      place('layout');
+    }
     if (changed.includes(enabledKey)) {
+      syncNativeVisibility();
       if (enabledHere()) {
+        turnedOffHere = false;
         autoState = {};
         if (!run && !loading && !tracks.length) scan();
         autoStart(true);
@@ -1086,16 +1502,417 @@
         autoVersion++;
         stop();
         hideToast();
-        if (!ui.panel.hidden) ui.status.textContent = 'Subtitles are off.';
+        ui.status.textContent = '';
       }
-    } else if (!applying && changed.some((k) => k.startsWith('lang.')) && enabledHere() && autoAllowed()) {
-      // Changing the defaults applies them to the current title too.
+    } else if (
+      !customSelection && !carryUsed && changed.some((k) => k.startsWith('lang.')) && enabledHere() && autoAllowed()
+    ) {
       autoVersion++;
+      trackLoadError = translationProblem = false;
       hideToast();
+      ui.status.textContent = '';
       stop();
+      if (!editingSelection) syncSelection();
       autoStart(true);
     }
   }
+  // Word cards. While the video is paused, the words of line 1 take the pointer: resting on one opens
+  // a card written by Chrome's on-device model, and a click keeps the card open.
+  const segmenters = new Map();
+  // card: the open card. lookup: the request still being written, which outlives a closed card
+  // so that coming back to the word finds it ready.
+  let card = null,
+    lookup,
+    dwell,
+    leave;
+  // The language of line 1 when word cards can work on it.
+  let wordsTag, wordsCode;
+  function wordsLanguage() {
+    if (!P.get('words.enabled') || !run?.readers) return '';
+    // Asked on every tick, so the track's language tag is normalized once.
+    const tag = ui.lines[0].lang || '';
+    if (tag !== wordsTag) wordsCode = normalize((wordsTag = tag));
+    return P.modelLanguages.includes(wordsCode) ? wordsCode : '';
+  }
+  // Pieces of a line that belong together as one word: [start, end) ranges, by language and text.
+  // The model's regrouping of a line and the stretch a card names for its headword both land here.
+  const joins = new Map();
+  let joinsRevision = 0;
+  const lineKey = (lang, text) => lang + '\n' + text;
+  function join(key, ranges) {
+    const merged = [];
+    for (const [start, end] of [...(joins.get(key) || []), ...ranges].sort((a, b) => a[0] - b[0])) {
+      const last = merged.at(-1);
+      if (last && start < last[1]) last[1] = Math.max(last[1], end);
+      else merged.push([start, end]);
+    }
+    if (!joins.has(key) && joins.size >= 300) joins.delete(joins.keys().next().value);
+    joins.set(key, merged);
+    joinsRevision++;
+  }
+  // The browser's own word pieces of a line.
+  function pieces(lang, text) {
+    if (!segmenters.has(lang)) segmenters.set(lang, new Intl.Segmenter(lang, { granularity: 'word' }));
+    const list = [];
+    for (const { segment, index, isWordLike } of segmenters.get(lang).segment(text))
+      if (isWordLike) list.push({ start: index, end: index + segment.length });
+    return list;
+  }
+  // Where saved words stand in a line. A saved word is found in the text itself, however the line is
+  // cut, as long as it starts where a piece starts.
+  function savedRanges(lang, text, list) {
+    const { whole, stems } = W.marks(lang);
+    const hay = text.toLowerCase().replace(/\s/g, ' ');
+    if (!whole.size || hay.length !== text.length) return [];
+    const starts = new Set(list.map((p) => p.start)),
+      ends = new Set(list.map((p) => p.end)),
+      found = [];
+    const scan = (needle, fits) => {
+      for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1))
+        if (starts.has(i) && fits(i + needle.length)) found.push([i, i + needle.length]);
+    };
+    for (const word of whole) scan(word, (end) => ends.has(end));
+    // A stem counts when an ending follows it: 書 in 書いた, not in 書類.
+    for (const stem of stems) scan(stem, (end) => /\p{Script=Hiragana}/u.test(hay[end] || ''));
+    return found;
+  }
+  // stamp: '<language>:<saved-words revision>:<joins revision>', or '' for plain text.
+  function writeWords(line, text, stamp) {
+    if (!stamp) {
+      line.textContent = text;
+      delete line.dataset.words;
+      return;
+    }
+    const lang = stamp.slice(0, stamp.indexOf(':')),
+      list = pieces(lang, text),
+      together = joins.get(lineKey(lang, text)) || [],
+      saved = savedRanges(lang, text, list);
+    const words = [];
+    for (const piece of list) {
+      const group = together.find(([start, end]) => piece.start >= start && piece.end <= end),
+        last = words.at(-1);
+      // Pieces inside one range make one word, with whatever stands between them.
+      if (group && last?.group === group) last.end = piece.end;
+      else words.push({ start: piece.start, end: piece.end, group });
+    }
+    const parts = [];
+    let at = 0;
+    for (const { start, end } of words) {
+      if (start > at) parts.push(text.slice(at, start));
+      const word = document.createElement('span');
+      word.className = saved.some(([from, to]) => start < to && end > from) ? 'w saved' : 'w';
+      word.textContent = text.slice(start, end);
+      word.dataset.at = start;
+      parts.push(word);
+      at = end;
+    }
+    if (at < text.length) parts.push(text.slice(at));
+    line.replaceChildren(...parts);
+    line.dataset.words = stamp;
+  }
+  // The word under the card. Words are found by their place in the line, since pieces can merge.
+  const cardWord = () =>
+    card &&
+    [...ui.lines[0].querySelectorAll('.w')].find(
+      (word) => +word.dataset.at <= card.at && card.at < +word.dataset.at + word.textContent.length
+    );
+  // Japanese is written without spaces, and the browser cuts its words into small pieces. While the
+  // video is paused on a line, the model regroups the pieces. A card lookup always goes first.
+  const grouped = new Set();
+  let splitting,
+    writing = 0,
+    splitAfter = 0;
+  function regroup() {
+    const lang = wordsLanguage(),
+      text = ui.lines[0].textContent,
+      key = lineKey(lang, text);
+    if (!L.splits(lang) || splitting || writing || grouped.has(key) || performance.now() < splitAfter) return;
+    const controller = (splitting = new AbortController());
+    L.split(lang, text, controller.signal)
+      .then(
+        (ranges) => {
+          // No answer yet: the model is not ready, so ask again in a while.
+          if (ranges === undefined) return void (splitAfter = performance.now() + 2000);
+          // An answer that is not the line it was given is dropped, and not asked for again.
+          if (grouped.size >= 300) grouped.clear();
+          grouped.add(key);
+          if (ranges) join(key, ranges);
+        },
+        () => {}
+      )
+      .finally(() => splitting === controller && (splitting = null));
+  }
+  function markCard() {
+    const word = cardWord();
+    if (word) word.classList.add('on');
+    else closeCard();
+  }
+  function closeCard() {
+    clearTimeout(dwell);
+    clearTimeout(leave);
+    if (!card) return;
+    card = null;
+    ui.lines[0].querySelector('.w.on')?.classList.remove('on');
+    ui.card.panel.hidden = true;
+  }
+  function placeCard() {
+    const word = cardWord();
+    if (!word) return closeCard();
+    const box = videoBox(),
+      at = word.getBoundingClientRect(),
+      width = Math.max(200, Math.min(360, box.width - 16)),
+      center = ((at.left + at.right) / 2 - box.host.left) / box.scaleX,
+      lineTop = (ui.lines[0].getBoundingClientRect().top - box.host.top) / box.scaleY;
+    // The card stays where it opened when its word grows into an expression.
+    card.center ??= center;
+    const left = Math.max(box.left + 8, Math.min(card.center - width / 2, box.left + box.width - width - 8));
+    // Anchored by its bottom edge, so the card grows upward as the model answers.
+    const place = [width, left, ui.host.offsetHeight - lineTop + 8, Math.max(140, lineTop - box.top - 16)].join(':');
+    if (place === card.place) return;
+    card.place = place;
+    const style = ui.card.panel.style;
+    [style.width, style.left, style.bottom, style.maxHeight] = place.split(':').map((n) => n + 'px');
+  }
+  function scene() {
+    const t = playhead() ?? 0;
+    const url = new URL(location.href);
+    url.hash = '';
+    let title = document.title
+      .replace(/^\(\d+\)\s*/, '')
+      .replace(/\s*[-|–—]\s*(YouTube|Netflix|Prime Video|Disney\+|HBO Max|Max)\s*$/i, '')
+      .trim();
+    if (Object.values(P.services).includes(title)) title = '';
+    // The start of the line, so the link replays it.
+    return { service, title: title.slice(0, 200), url: url.href, time: Math.floor(cueAt(cues(t), t)?.start ?? t) };
+  }
+  function openCard(word, pin) {
+    const line = ui.lines[0];
+    if (!word.isConnected || !('words' in ui.host.dataset)) return;
+    if (cardWord() === word) {
+      if (pin) ui.card.setPinned((card.pinned = true));
+      return;
+    }
+    closeCard();
+    const at = +word.dataset.at,
+      sentence = line.textContent,
+      before = sentence.slice(0, at),
+      segment = word.textContent,
+      learn = wordsLanguage(),
+      explain = P.get('words.language'),
+      second = ui.lines[1],
+      secondLang = normalize(second.lang || '');
+    card = {
+      at,
+      pinned: pin,
+      sentence,
+      translation: second.textContent,
+      source: scene(),
+      request: {
+        learn,
+        explain,
+        before,
+        segment,
+        after: sentence.slice(before.length + segment.length),
+        // Line 2 helps pick the right sense when the model reads its language.
+        hint: secondLang !== learn && ['en', L.writes(explain)].includes(secondLang) ? second.textContent : ''
+      }
+    };
+    word.classList.add('on');
+    ui.card.open(segment, learn, explain);
+    ui.card.setPinned(pin);
+    placeCard();
+    void writeCard(card);
+  }
+  const cardNotes = {
+    missing: 'Word cards need Chrome 148 or newer on a computer.',
+    unavailable:
+      'Chrome’s on-device AI can’t run here. It needs about 22 GB of free disk space and a recent graphics card or 16 GB of memory.',
+    unsupported: 'Word cards are not available for this language.'
+  };
+  async function writeCard(c, prepared = false) {
+    const { learn, explain } = c.request;
+    try {
+      if (!prepared) {
+        const state = await L.status(learn, explain);
+        if (card !== c) return;
+        if (state === 'download') return offerDownload(c);
+        if (state !== 'ready')
+          return ui.card.message(
+            state === 'untranslatable'
+              ? 'Chrome can’t translate cards into ' + P.name(explain) + ' on this device. Choose another language in General.'
+              : cardNotes[state]
+          );
+      }
+      ui.card.message('Looking up…');
+      // One request at a time: the model answers them in turn.
+      lookup?.abort();
+      splitting?.abort();
+      const controller = (lookup = new AbortController());
+      writing++;
+      try {
+        await L.lookup(c.request, controller.signal, (data, done) => {
+          // A word starred before its examples arrived gets them now.
+          if (done && W.has(data.lang, data.headword))
+            W.update(W.id(data.lang, data.headword), { senses: data.senses, usage: data.usage, examples: data.examples }).catch(() => {});
+          if (!c.widened) {
+            c.widened = true;
+            c.wide = widen(c, data.span);
+          }
+          // The finished card also answers for the wider word, which is what the pointer finds next.
+          if (done && c.wide) L.remember({ ...c.request, ...c.wide }, data);
+          if (card !== c) return;
+          c.data = data;
+          ui.card.fill(data, done);
+          ui.card.setSaved(W.has(data.lang, data.headword));
+        });
+      } finally {
+        writing--;
+      }
+    } catch {
+      if (card !== c) return;
+      ui.card.message('Chrome could not write this card.', 'Try again');
+      ui.card.action.onclick = () => card === c && writeCard(c);
+    }
+  }
+  // The card names the stretch of the line its headword covers: 'give up' for a card opened on 'give'.
+  // The hovered word grows to that stretch. Returns the wider word as the parts of a request.
+  function widen(c, stretch) {
+    const { learn, segment } = c.request,
+      text = c.sentence,
+      tokens = (stretch || '').trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return;
+    const list = pieces(learn, text);
+    const pattern = new RegExp(tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), 'gi');
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index,
+        end = start + match[0].length;
+      if (start > c.at || end < c.at + segment.length || end - start <= segment.length) continue;
+      // Most of a line is a clause, not an expression.
+      const inside = list.filter((p) => p.start >= start && p.end <= end).length;
+      if (list.length >= 4 && inside > list.length * 0.6) return;
+      join(lineKey(learn, text), [[start, end]]);
+      return { before: text.slice(0, start), segment: text.slice(start, end), after: text.slice(end) };
+    }
+  }
+  function offerDownload(c) {
+    ui.card.message('Word cards are written by Chrome’s AI on this computer. It needs a one-time download.', 'Download');
+    ui.card.action.onclick = () => {
+      if (card !== c) return;
+      // The download may only start inside this click. Keep the card open to show its progress.
+      const ready = L.prepare(c.request.learn, c.request.explain, (what, loaded) => {
+        if (card === c)
+          ui.card.message(
+            (what === 'model' ? 'Downloading Chrome’s AI model · ' : 'Downloading language pack · ') +
+              Math.round(loaded * 100) + '%'
+          );
+      });
+      ui.card.setPinned((c.pinned = true));
+      ui.card.message('Preparing Chrome’s AI…');
+      ready.then(
+        () => card === c && writeCard(c, true),
+        () => {
+          if (card !== c) return;
+          ui.card.message('Chrome could not download its AI model. Check your connection and free disk space.', 'Try again');
+        }
+      );
+    };
+  }
+  // The Open scene link of a saved word carries the time of its line.
+  let sceneTime = Number(/(?:^#|&)lingobyline-t=(\d+(?:\.\d+)?)/.exec(location.hash)?.[1] ?? NaN);
+  if (!Number.isFinite(sceneTime)) sceneTime = undefined;
+  let hintVersion = 0;
+  async function syncWordsHint() {
+    if (!ui) return;
+    const version = ++hintVersion;
+    const lang = run?.readers ? normalize(ui.lines[0].lang || '') : '';
+    const supported = new Intl.ListFormat('en', { type: 'disjunction' }).format(P.modelLanguages.map(P.name).sort());
+    let text = 'Works when line 1 is ' + supported + '.';
+    if (!P.get('words.enabled')) text = '';
+    else if (lang && !P.modelLanguages.includes(lang)) text = 'Not available for ' + P.name(lang) + '. ' + text;
+    else {
+      const state = await L.status(lang || 'en', P.get('words.language'));
+      if (version !== hintVersion) return;
+      text =
+        state === 'ready'
+          ? lang ? '' : text
+          : state === 'download'
+            ? 'Chrome downloads what it needs the first time you open a card.'
+            : state === 'untranslatable'
+              ? 'Chrome can’t translate cards into ' + P.name(P.get('words.language')) + ' on this device.'
+              : cardNotes[state];
+    }
+    ui.wordsHint.textContent = text;
+  }
+  function wireWords() {
+    const line = ui.lines[0],
+      panel = ui.card.panel;
+    const wordAt = (e) => (e.target instanceof Element ? e.target.closest('.w') : null);
+    const later = () => {
+      clearTimeout(leave);
+      if (card && !card.pinned) leave = setTimeout(closeCard, 250);
+    };
+    line.addEventListener('pointerover', (e) => {
+      const word = wordAt(e);
+      clearTimeout(dwell);
+      if (!word) return;
+      // A pinned card stays on its word until another word is clicked.
+      if (card?.pinned) return;
+      if (cardWord() === word) return clearTimeout(leave);
+      dwell = setTimeout(() => openCard(word, false), 300);
+    });
+    line.addEventListener('pointerout', () => {
+      clearTimeout(dwell);
+      later();
+    });
+    line.addEventListener('click', (e) => {
+      const word = wordAt(e);
+      if (!word) return;
+      clearTimeout(dwell);
+      clearTimeout(leave);
+      openCard(word, true);
+    });
+    panel.addEventListener('pointerenter', () => clearTimeout(leave));
+    panel.addEventListener('pointerleave', later);
+    ui.card.close.onclick = closeCard;
+    ui.card.star.onclick = () => {
+      const data = card?.data;
+      if (!data) return;
+      const failed = () => toast('Chrome could not save this word.');
+      if (W.has(data.lang, data.headword)) W.remove(W.id(data.lang, data.headword)).catch(failed);
+      else
+        W.save({
+          ...data,
+          surface: cardWord()?.textContent || data.surface,
+          sentence: card.sentence,
+          translation: card.translation,
+          source: card.source
+        }).catch(failed);
+    };
+    W.subscribe(() => card?.data && ui.card.setSaved(W.has(card.data.lang, card.data.headword)));
+    ui.wordsOpen.onclick = ui.card.words.onclick = () =>
+      chrome.runtime.sendMessage({ type: 'open-words' }).catch(() => {});
+    for (const input of ui.wordsSwitch)
+      input.onchange = () => P.set({ 'words.enabled': input.checked }).catch(() => {});
+    ui.wordsLanguage.onchange = () => P.set({ 'words.language': ui.wordsLanguage.value }).catch(() => {});
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (card && !e.composedPath().some((n) => n === panel || n === line)) closeCard();
+      },
+      true
+    );
+    addEventListener(
+      'keydown',
+      (e) => {
+        if (!card || e.key !== 'Escape') return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeCard();
+      },
+      true
+    );
+  }
+
   function reveal(e) {
     if (!run?.readers) return;
     ui.lines.forEach((line, i) => {
@@ -1109,79 +1926,169 @@
   let toggle;
   function ensure() {
     if (ui) return;
-    ui = IntertitlePicker.create(provider);
+    ui = IntertitlePicker.create(provider, service);
     toggle = IntertitlePicker.createToggle();
+    ui.float.append(toggle.host);
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, hideNative];
+    syncNativeVisibility();
     if (youtube) {
       for (const event of ['yt-navigate-finish', 'popstate']) window.addEventListener(event, () => scan());
     }
     ui.close.onclick = close;
     ui.done.onclick = close;
     ui.generalDone.onclick = close;
-    ui.stop.onclick = () => {
+    // The clicked button hides itself. Line 1 is disabled while subtitles load, so the tab takes the focus then.
+    const focusTracks = () => (ui.first.disabled ? ui.showTracks(true) : ui.first.focus({ preventScroll: true }));
+    ui.enableVideo.onclick = () => {
+      setEnabled(true);
+      focusTracks();
+    };
+    // Back to the defaults, in this video and in the ones after it.
+    const useDefaults = () => {
+      customSelection = undefined;
+      carryUsed = false;
+      setCarry();
+      editingSelection = trackLoadError = translationProblem = false;
+      autoVersion++;
+      ui.status.textContent = '';
       stop();
-      setEnabled(false);
-      ui.status.textContent = 'Subtitles are off.';
+      syncSelection();
+      autoStart(true);
+    };
+    ui.useDefaults.onclick = () => {
+      useDefaults();
+      focusTracks();
+    };
+    ui.generalUseDefaults.onclick = () => {
+      useDefaults();
+      // The button hides itself, so focus moves to the languages it gave way to.
+      ui.langFirst.focus({ preventScroll: true });
+    };
+    ui.saveDefaults.onclick = async () => {
+      const languages = selectedLanguages();
+      if (!languages) return;
+      const selection = run;
+      try {
+        await P.set(languages);
+        if (run === selection) ui.status.textContent = 'Default languages saved.';
+      } catch {
+        if (run === selection) ui.status.textContent = 'Chrome could not save your default languages.';
+      }
     };
     ui.refresh.onclick = () => {
       signature = 'rescan';
       packetStamp = '';
       scan();
     };
-    ui.apply.onclick = apply;
-    ui.ai.onchange = updatePairs;
+    ui.tracksForm.onsubmit = (event) => {
+      event.preventDefault();
+      apply();
+    };
     ui.useProvider.onclick = () => {
       if (loading) stop();
       translationProblem = false;
-      ui.ai.checked = false;
-      updatePairs();
-      ui.status.textContent = 'Select a provider track for the second line, then press Show subtitles.';
+      const providerTrack = match(P.get('lang.second'), ui.first.value) ??
+        tracks.find((t) => t.id !== ui.first.value);
+      ui.second.value = providerTrack?.id ?? '';
+      ui.second.onchange();
       ui.second.focus();
     };
-    ui.source.onchange = updatePairs;
-    ui.first.onchange = controls;
-    ui.second.onchange = controls;
-    ui.target.onchange = controls;
+    ui.first.onchange = () => {
+      editingSelection = true;
+      if (ui.source.value === ui.first.dataset.previousTrack || !pick(ui.source)) {
+        ui.source.value = ui.first.value;
+        updatePairs();
+      } else controls();
+      ui.first.dataset.previousTrack = ui.first.value;
+    };
+    ui.second.onchange = () => {
+      editingSelection = true;
+      updatePairs(P.get('lang.second'));
+    };
+    ui.source.onchange = () => {
+      editingSelection = true;
+      updatePairs();
+    };
+    ui.target.onchange = () => {
+      editingSelection = true;
+      controls();
+    };
     ui.panel.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
         close();
       }
     });
-    for (const input of ui.enabled) input.onchange = () => setEnabled(input.checked);
+    ui.enabled.onchange = () => setEnabled(ui.enabled.checked);
+    for (const [id, input] of Object.entries(ui.serviceSwitches))
+      input.onchange = () => P.set({ ['enabled.' + id]: input.checked }).catch(() => {
+        ui.status.textContent = 'Chrome could not save this setting.';
+      });
     for (const line of ['first', 'second'])
-      for (const inputs of ui.visibility[line])
-        for (const input of Object.values(inputs))
-          input.onchange = () => P.set({ ['visibility.' + line]: input.value }).catch(() => {});
+      for (const input of ui.visibility[line].flatMap(Object.values))
+        input.onchange = () => P.set({ ['visibility.' + line]: input.value }).catch(() => {});
     ui.langFirst.onchange = () => P.set({ 'lang.first': ui.langFirst.value }).catch(() => {});
     ui.langSecond.onchange = () => P.set({ 'lang.second': ui.langSecond.value }).catch(() => {});
     ui.swap.onclick = () => P.swapLanguages().catch(() => {});
     for (const input of ui.autoPause) input.onchange = () => P.set({ autoPause: input.checked }).catch(() => {});
-    ui.transcriptSwitch.onchange = () => P.set({ 'transcript.open': ui.transcriptSwitch.checked }).catch(() => {});
+    for (const input of ui.transcriptSwitch)
+      input.onchange = () => P.set({ 'transcript.open': input.checked }).catch(() => {});
     ui.transcript.close.onclick = () => P.set({ 'transcript.open': false }).catch(() => {});
     editShortcuts();
+    wireWords();
     ui.toastDismiss.onclick = hideToast;
     toggle.main.onclick = () => setEnabled(!enabledHere());
-    toggle.more.onclick = () => (ui.menu.hidden ? openMenu() : closeMenu(true));
-    ui.settings.onclick = () => open('general');
-    ui.menu.addEventListener('focusout', () =>
+    // The popover needs a docked button and room above it. Otherwise the button opens settings.
+    toggle.more.onclick = () => {
+      if (quickOpen()) return closeQuick(true);
+      const box = video && videoBox();
+      if (toggle.host.dataset.native && ui.panel.hidden && box?.width >= 340 && box.height >= 360) openQuick();
+      else open('tracks');
+    };
+    ui.quickFirst.onchange = ui.quickSecond.onchange = quickChoose;
+    ui.quickEnable.onclick = () => {
+      setEnabled(true);
+      // Line 1 stays disabled while the title has no tracks.
+      (ui.quickFirst.disabled ? ui.quickSettings : ui.quickFirst).focus({ preventScroll: true });
+    };
+    ui.quickSettings.onclick = () => open('general');
+    // The popover shows the same messages as settings, while it is open.
+    new MutationObserver(() => (ui.quickStatus.textContent = quickOpen() ? ui.status.textContent : '')).observe(ui.status, {
+      childList: true,
+      characterData: true,
+      subtree: true
+    });
+    ui.quick.addEventListener('focusout', () =>
       setTimeout(() => {
-        if (!ui.menu.contains(ui.shadow.activeElement) && !toggle.host.shadowRoot.activeElement) closeMenu();
+        if (!ui.quick.contains(ui.shadow.activeElement) && !toggle.host.shadowRoot.activeElement) closeQuick();
       })
     );
-    ui.menu.addEventListener('keydown', (e) => {
+    ui.quick.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        closeMenu(true);
+        closeQuick(true);
       }
     });
     document.addEventListener(
       'pointerdown',
       (e) => {
-        if (!ui.menu.hidden && !e.composedPath().some((n) => n === ui.menu || n === toggle.host)) closeMenu();
+        if (quickOpen() && !e.composedPath().some((n) => n === ui.quick || n === toggle.host)) closeQuick();
       },
       true
     );
+    for (const select of [ui.welcomeFirst, ui.welcomeSecond]) select.onchange = syncWelcome;
+    ui.welcomeStart.onclick = () => {
+      const entries = { 'lang.first': ui.welcomeFirst.value, 'lang.second': ui.welcomeSecond.value, 'onboarding.done': true };
+      for (const id of Object.keys(P.services)) entries['enabled.' + id] = true;
+      P.set(entries).catch(() => toast('Chrome could not save this setting.'));
+    };
+    ui.welcomeClose.onclick = () => P.set({ 'onboarding.done': true }).catch(() => {});
+    ui.welcome.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        ui.welcomeClose.click();
+      }
+    });
     document.addEventListener(
       'pointermove',
       (e) => {
@@ -1189,7 +2096,7 @@
         const r = video.getBoundingClientRect();
         if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
           pointerUntil = performance.now() + 2500;
-          if (!ui.float.hidden && ui.float.classList.contains('idle')) place();
+          if (!ui.float.hidden && ui.float.classList.contains('idle')) place('layout');
         }
         reveal(e);
       },
@@ -1228,19 +2135,23 @@
   function open(tab = 'tracks') {
     if (!onWatch()) return;
     ensure();
-    const fromMenu = !ui.menu.hidden;
-    closeMenu();
-    if (ui.panel.hidden) previousFocus = fromMenu ? toggle.more : document.activeElement;
+    const fromQuick = quickOpen();
+    closeQuick();
+    if (ui.panel.hidden)
+      previousFocus = fromQuick ? toggle.more : toggle.host.shadowRoot.activeElement || document.activeElement;
+    if (ui.panel.hidden) editingSelection = false;
     ui.panel.hidden = false;
+    toggle.more.setAttribute('aria-expanded', 'true');
     signature = 'rescan';
     scan();
     mount();
     ui.showTab(tab, true);
+    void syncWordsHint();
     render();
     startTimer();
   }
 
-  // Always-on watcher: keeps the toggle in the player and starts subtitles for new titles.
+  // Always-on watcher: keeps the overlay on the video and starts subtitles for new titles.
   let lastWatch = 0,
     waits = 0;
   function watch() {
@@ -1264,7 +2175,7 @@
     place();
     autoStart();
   }
-  P.ready.then(() => {
+  Promise.all([P.ready, carryReady]).then(() => {
     watch();
     setInterval(watch, 1000);
     let pending = false,
@@ -1278,20 +2189,14 @@
       pending = true;
       requestAnimationFrame(() => {
         pending = false;
-        if (toggle.host.isConnected && !toggle.host.hasAttribute('data-floating')) return;
-        const cheap = () => {
-          quick = true;
-          try {
-            place();
-          } finally {
-            quick = false;
-          }
-        };
+        // A docked button stays put: only what floats over the video is repositioned.
+        if (toggle.host.isConnected && toggle.host.dataset.native) return place('layout');
         // Once the bar is known, only look for it again. Finding the video is left to the interval.
-        if (barSeen) return cheap();
+        if (barSeen) return place('quick');
+        // Reposition immediately and throttle finding a video that the player inserted or moved.
         const wait = 250 - (performance.now() - lastMutation);
         if (wait > 0) {
-          cheap();
+          place('quick');
           trailing ??= setTimeout(() => {
             trailing = undefined;
             lastMutation = performance.now();

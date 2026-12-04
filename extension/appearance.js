@@ -13,9 +13,9 @@ const IntertitleAppearance = (() => {
   };
   const settings = {
     firstSize: { default: 100, min: 60, max: 160, step: 5, unit: '%', label: 'First line size' },
-    firstColor: { default: '#ffffff', label: 'First line color' },
+    firstColor: { default: '#f8efe9', label: 'First line color' },
     secondSize: { default: 66, min: 60, max: 160, step: 1, unit: '%', label: 'Second line size' },
-    secondColor: { default: '#d6f5c7', label: 'Second line color' },
+    secondColor: { default: '#c6dfb5', label: 'Second line color' },
     font: { default: 'default', options: { default: 'Default', system: 'System', serif: 'Serif', mono: 'Monospace' }, label: 'Font family' },
     weight: { default: '600', options: { 400: 'Regular', 600: 'Semibold', 700: 'Bold' }, label: 'Font weight' },
     edge: { default: 'shadow', options: { shadow: 'Shadow', outline: 'Outline', none: 'None' }, label: 'Text edge' },
